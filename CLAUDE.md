@@ -376,7 +376,12 @@ Zones are only for a realistic test layout; the magnet ignores them.
     as it would tile (`least_motion_view`), and the fling is re-aimed
     (`velocity_to_rest`) so the ordinary coast stops exactly there, then glides
     the last px (`coast_to`). Slow release (< 300 u/s) settles onto a shot
-    within 0.35 W; no shot near → free coast. No intent prediction yet.
+    within 0.35 W; no shot near → free coast. A pan that started on a shot
+    (frame within 0.05 W of one) and carried the frame ≥ 0.15 W
+    (`LEAVE_AFTER`) never lands back on that shot (`shot_near_where`
+    filters its window set out): the perfectly fitting shot it left used
+    to outscore the shots it headed for, so a quarter-screen drag snapped
+    back (user, 2026-12-06: "very reluctant to move"). No intent prediction yet.
     Panning is lighter than the target search (user, 2026-12-05: "too locked
     in"): `assist` runs at `PAN_STRENGTH` 0.35 (search radius and landing
     still use `STRENGTH` 0.7), and magnetism is weighted by heading
@@ -502,7 +507,12 @@ Zones are only for a realistic test layout; the magnet ignores them.
     Keyboard zoom in/out steps the viewfinder when it is up. zoom-to-fit
     (bound to the mod key tapped alone, user 2026-12-05) =
     `pancake_show_everything`: lets go of the shot, fits every window at
-    home, and a second tap relocks the shot it left (`everything_return`).
+    home, and a second tap goes back to the mode and place it left
+    (`EverythingReturn`: locked shot, mouse viewfinder overview/preview at
+    its frame, touchpad viewfinder stage, or plain camera + zoom). User,
+    2026-12-06: panning the map in between must not lose the way back, so
+    it no longer depends on driftwm's `overview_return`; only entering
+    another mode (any viewfinder) makes the next tap a fresh fit.
   - Session restore: `[session] restore_windows = "relaunch"` in
     `config/driftwm.toml` (user, 2026-12-05). driftwm's default (`true`) brought
     windows open at logout back as blank stand-ins that only relaunch when
@@ -613,6 +623,19 @@ Zones are only for a realistic test layout; the magnet ignores them.
     `OVERLAY_PNG=` saves the scene).
   - Not yet: intent prediction, the "½ wide · 1 tall" size label while
     carrying (`tabletop::preset_of` is there for it).
+- Nix (2026-12-06, for the user's roommate on NixOS; the user has no Nix):
+  `flake.nix` + `nix/package.nix` (bar, dock, frames module, config with
+  store paths, `pancake-autostart`, `pancake-session` → `driftwm-session`
+  with `DRIFTWM_CONFIG` = `~/.config/pancake/driftwm.toml` if present, else
+  the store copy) + `nix/nixos-module.nix` (`programs.pancake.enable`, on
+  top of driftwm's own module; the fork is built with the system nixpkgs).
+  Input `driftwm` is source only (`flake = false`), default URL is this
+  machine's clone; the roommate overrides it with `path:` URLs (root can't
+  read a user-owned git repo via git+file). Instructions: `NIX.md`. Handoff:
+  git bundles of both repos (`dev/make-nix-handoff.sh`). Tested in the
+  `docker.io/nixos/nix` container (packages build, NixOS system evaluates,
+  sessions = pancake + driftwm); never booted on real NixOS.
+  Keep `nix/package.nix`'s autostart in step with `vm/pancake/pancake-autostart`.
 - Nested-dev caveat: driftwm's winit backend blocks in eglSwapBuffers while
   GNOME withholds frame callbacks (window hidden/covered), so any animation
   freezes the nested compositor (IPC included) until the window is shown.
