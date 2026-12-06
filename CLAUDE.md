@@ -382,6 +382,10 @@ Zones are only for a realistic test layout; the magnet ignores them.
     filters its window set out): the perfectly fitting shot it left used
     to outscore the shots it headed for, so a quarter-screen drag snapped
     back (user, 2026-12-06: "very reluctant to move"). No intent prediction yet.
+    Touchpad pans in the viewfinder stage move `[zoom] viewfinder_pan`
+    × the finger travel (default 1.75, 0.25–5; user, 2026-12-06: 1:1 was
+    not sensitive enough), applied before the aim assist, so flings coast
+    further too. The map and tiled swipes are unchanged.
     Panning is lighter than the target search (user, 2026-12-05: "too locked
     in"): `assist` runs at `PAN_STRENGTH` 0.35 (search radius and landing
     still use `STRENGTH` 0.7), and magnetism is weighted by heading
@@ -415,7 +419,12 @@ Zones are only for a realistic test layout; the magnet ignores them.
     does, so half/quarter zones equal the half/quarter tiles exactly.
     The drop also sets the window's `restore_size`: tiling records that as
     the size to restore, so zooming out keeps the window snapped (it used
-    to go back to its pre-snap size).
+    to go back to its pre-snap size). Every recorded home size is clamped
+    to the client's min/max (`clamp_to_client`; `apply_tile` also heals an
+    old one): Discord (min 800) dropped in a 705 px half zone got a home it
+    refused, each restore recentred it for the size it took, and the home
+    drifted ~48 px per round trip (user, 2026-12-06: a gap appeared between
+    snapped windows after swiping back and forth).
     Clusters dragged together are left alone.
   - Mouse overview carry (`src/state/carry.rs`): hold left over the window
     under the crosshair to pick it up; it rides along (grip kept as a
@@ -658,7 +667,11 @@ window placement and compositing:
 - VM entry point: `vm/run.sh` (builds what is missing, defines, starts, opens Boxes;
   `--rebuild`, `--arm`, `--stop`). Default is the x86 VM (`vm/build-x86.sh`):
   Debian trixie + the arch-independent Reform packages + Sway, KVM + virgl.
-- Chosen route: MNT Reform (Sway) simulated in a VM. `vm/build-image.sh` builds
+- Target (user, 2026-12-06): Pancake on driftwm, eventually on the **MNT
+  Reform Next**. A GNOME Shell extension base was considered (mutter maps
+  input through window actor transforms, so zoomed windows could stay live)
+  and parked: driftwm stays. Keep aarch64 builds working and rendering cheap.
+- Earlier route (superseded by driftwm): MNT Reform (Sway) simulated in a VM. `vm/build-image.sh` builds
   `reform-system-any` with upstream `reform-system-image/mkimage.sh` in a Debian
   podman container (patched copy uses mmdebstrap `--mode=root`, because rootless
   podman lacks the subuids for nested unshare). Pancake on Sway = a layer-shell

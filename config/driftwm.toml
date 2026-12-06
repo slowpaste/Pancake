@@ -40,6 +40,9 @@ shots = true
 # preview sits halfway to full size, and the pinch stages move with it.
 [zoom]
 viewfinder = 60
+# How far a 3-finger pan in the touchpad's viewfinder stage moves the table,
+# as a multiple of the finger travel (1 = follows the fingers, as the map does).
+viewfinder_pan = 1.75
 
 [keybindings]
 "mod+v" = "viewfinder toggle"
