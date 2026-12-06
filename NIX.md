@@ -13,7 +13,7 @@ You got two git bundle files. Clone them anywhere, e.g. `~/src`:
 
 ```sh
 mkdir -p ~/src && cd ~/src
-git clone /path/to/pancake.bundle pancake
+git clone -b main /path/to/pancake.bundle pancake
 git clone -b pancake /path/to/driftwm.bundle driftwm
 ```
 
