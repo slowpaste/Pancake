@@ -636,6 +636,14 @@ Zones are only for a realistic test layout; the magnet ignores them.
   `docker.io/nixos/nix` container (packages build, NixOS system evaluates,
   sessions = pancake + driftwm); never booted on real NixOS.
   Keep `nix/package.nix`'s autostart in step with `vm/pancake/pancake-autostart`.
+  The roommate's config is NIXLAB (github.com/NAXLAB/NIXLAB: niri + DMS,
+  desktop PC with an AMD GPU and a mouse, no touchpad). It autologins
+  with greetd straight into niri (no session menu), so NIX.md suggests
+  `initial_session` = niri + `default_session` = tuigreet. It sets
+  `xdg.portal.extraPortals` itself, which drops driftwm's mkDefault
+  portals, so the Pancake module adds wlr/gtk and `xdg.portal.config.driftwm`
+  at normal priority (merges). Tested against a stand-in config
+  (niri, GNOME services without GDM, greetd, their portal settings).
 - Nested-dev caveat: driftwm's winit backend blocks in eglSwapBuffers while
   GNOME withholds frame callbacks (window hidden/covered), so any animation
   freezes the nested compositor (IPC included) until the window is shown.

@@ -31,8 +31,23 @@ in
     services.displayManager.sessionPackages = [ cfg.package ];
     # The bar's icons.
     fonts.packages = [ pkgs.font-awesome ];
-    # libseat for the udev backend when the display manager doesn't hand a
-    # seat over through logind.
-    services.seatd.enable = lib.mkDefault true;
+
+    # Portals inside the session. driftwm's module only sets these with
+    # mkDefault, so a config that lists its own portals (GNOME's, say)
+    # silently drops them, and screen sharing and screenshots then fail in
+    # driftwm (the GNOME portal only screencasts under mutter or niri).
+    # Lists merge, and `config.driftwm` writes driftwm-portals.conf without
+    # displacing other desktops' portal configs.
+    xdg.portal = {
+      enable = true;
+      extraPortals = [ pkgs.xdg-desktop-portal-wlr pkgs.xdg-desktop-portal-gtk ];
+      config.driftwm = {
+        default = [ "gtk" ];
+        "org.freedesktop.impl.portal.ScreenCast" = [ "wlr" ];
+        "org.freedesktop.impl.portal.Screenshot" = [ "wlr" ];
+        "org.freedesktop.impl.portal.Secret" = [ "gnome-keyring" ];
+        "org.freedesktop.impl.portal.Inhibit" = [ "none" ];
+      };
+    };
   };
 }
