@@ -1,0 +1,97 @@
+// Waybar for Pancake (driftwm fork). Layer-shell bar along the top; driftwm
+// keeps it out of the usable area, so the viewfinder frame and tiles sit below it.
+{
+  "layer": "top",
+  "position": "top",
+  "height": 28,
+  "spacing": 6,
+  "modules-left": ["custom/pancake", "custom/vfzoom", "cffi/frames"],
+  "modules-center": ["clock"],
+  "modules-right": ["custom/scale", "tray", "pulseaudio", "backlight", "network", "cpu", "memory", "battery", "custom/power"],
+
+  "custom/pancake": {
+    "exec": "pancake-status",
+    "return-type": "json",
+    "interval": 1,
+    "on-click": "driftwm msg action viewfinder toggle",
+    "on-scroll-up": "driftwm msg action viewfinder in",
+    "on-scroll-down": "driftwm msg action viewfinder out"
+  },
+  // Viewfinder zoom (driftwm viewfinder-zoom, remembered across sessions):
+  // how far the overview zooms out. Scroll: 5% closer/further; click steps up
+  // round 20–95%; right-click steps down; middle-click resets to the config's.
+  // An open overview re-zooms straight away.
+  "custom/vfzoom": {
+    "exec": "pancake-status vfzoom",
+    "return-type": "json",
+    "interval": 2,
+    "on-click": "driftwm msg action viewfinder-zoom next",
+    "on-click-right": "driftwm msg action viewfinder-zoom down",
+    "on-click-middle": "driftwm msg action viewfinder-zoom reset",
+    "on-scroll-up": "driftwm msg action viewfinder-zoom up",
+    "on-scroll-down": "driftwm msg action viewfinder-zoom down"
+  },
+  // Display scale of this monitor (driftwm output-scale, remembered per monitor).
+  // Click steps round 100–200% (the pointer stays on the button, so click on);
+  // right-click steps down; middle-click resets.
+  "custom/scale": {
+    "exec": "pancake-status scale",
+    "return-type": "json",
+    "interval": 2,
+    "on-click": "driftwm msg action output-scale next",
+    "on-click-right": "driftwm msg action output-scale down",
+    "on-click-middle": "driftwm msg action output-scale reset"
+  },
+  // Log out: click once to arm ("Log out?"), again within 4 s to quit driftwm
+  "custom/power": {
+    "exec": "pancake-status power",
+    "return-type": "json",
+    "interval": 1,
+    "signal": 8,
+    "on-click": "pancake-status logout"
+  },
+  // Saved frames (driftwm bookmarks), then "+", drawn by bar/pancake-frames.c.
+  // Hover a number for a minimap of where that frame is on the table.
+  // click: go there (+: save the current frame under the next free number)
+  // middle-click: put the current frame under this number (overwrite)
+  // right-click: forget this number
+  "cffi/frames": {
+    "module_path": "/usr/local/lib/pancake/pancake-frames.so"
+  },
+  // waybar's own workspace buttons (no minimap); unused, kept as a fallback.
+  "ext/workspaces": {
+    "format": "{name}",
+    "sort-by-name": false,
+    "sort-by-id": true,
+    "on-click": "activate",
+    "on-click-middle": "deactivate",
+    "on-click-right": "close"
+  },
+  "clock": {
+    "format": "{:%a %d %b  %H:%M}",
+    "tooltip-format": "<tt>{calendar}</tt>"
+  },
+  "tray": { "icon-size": 16, "spacing": 8 },
+  "pulseaudio": {
+    "format": "{icon} {volume}%",
+    "format-muted": " muted",
+    "format-icons": { "default": ["", "", ""] },
+    "on-click": "pactl set-sink-mute @DEFAULT_SINK@ toggle",
+    "scroll-step": 5
+  },
+  "backlight": { "format": " {percent}%" },
+  "network": {
+    "format-wifi": " {essid}",
+    "format-ethernet": " wired",
+    "format-disconnected": " offline",
+    "tooltip-format": "{ifname} {ipaddr}"
+  },
+  "cpu": { "format": " {usage}%", "interval": 5 },
+  "memory": { "format": " {percentage}%", "interval": 10 },
+  "battery": {
+    "states": { "warning": 25, "critical": 10 },
+    "format": "{icon} {capacity}%",
+    "format-charging": " {capacity}%",
+    "format-icons": ["", "", "", "", ""]
+  }
+}

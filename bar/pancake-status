@@ -1,0 +1,54 @@
+#!/bin/sh
+# Waybar custom module: Pancake's viewfinder state and zoom, as JSON.
+#   pancake-status            one line, for "exec" with an interval
+#   pancake-status scale      the display scale module instead
+#   pancake-status vfzoom     the viewfinder zoom module instead
+#   pancake-status power      the log-out button
+#   pancake-status logout     click handler: the first click arms, a second
+#                             click within 4 s quits driftwm (ends the session)
+arm=${XDG_RUNTIME_DIR:-/tmp}/pancake-logout-${WAYLAND_DISPLAY:-wayland}
+armed() { [ -e "$arm" ] && [ $(( $(date +%s) - $(cat "$arm" 2>/dev/null || echo 0) )) -lt 4 ]; }
+case ${1-} in
+logout)
+	if armed; then rm -f "$arm"; exec driftwm msg action quit; fi
+	date +%s >"$arm"; pkill -RTMIN+8 waybar 2>/dev/null; exit 0 ;;
+power)
+	if armed; then
+		printf '{"text":"\357\200\221  Log out?","class":"armed","tooltip":"Click again to log out"}\n'
+	else
+		rm -f "$arm"
+		printf '{"text":"\357\200\221","class":"idle","tooltip":"Log out (click twice)"}\n'
+	fi
+	exit 0 ;;
+esac
+state=$(driftwm msg state 2>/dev/null) || { echo '{"text":"","class":"down"}'; exit 0; }
+if [ "${1-}" = vfzoom ]; then
+	printf '%s\n' "$state" | awk '
+	  $1 == "viewfinder-zoom" { pct = int($2 * 100 + 0.5) }
+	  END {
+	    if (pct == 0) { print "{\"text\":\"\",\"class\":\"down\"}"; exit }
+	    printf "{\"text\":\"⌖ %d%%\",\"class\":\"vfzoom\",\"tooltip\":\"Viewfinder zoom %d%%\\nscroll: closer / further · click: step up (round 20–95%) · right-click: step down · middle-click: reset\"}\n", pct, pct
+	  }'
+	exit 0
+fi
+if [ "${1-}" = scale ]; then
+	printf '%s\n' "$state" | awk '
+	  $1 == "scale" { pct = int($2 * 100 + 0.5) }
+	  END {
+	    if (pct == 0) { print "{\"text\":\"\",\"class\":\"down\"}"; exit }
+	    printf "{\"text\":\"  %d%%\",\"class\":\"scale\",\"tooltip\":\"Display scale %d%%\\nclick: next size (round 100–200%) · right-click: smaller · middle-click: reset\"}\n", pct, pct
+	  }'
+	exit 0
+fi
+printf '%s\n' "$state" | awk '
+  $1 == "zoom"       { zoom = int($2 * 100 + 0.5) }
+  $1 == "viewfinder" { vf = $2 }
+  $1 == "windows"    { n = $2 }
+  END {
+    if (vf == "") vf = "off"
+    label["off"] = "map"; label["overview"] = "viewfinder"; label["preview"] = "preview"
+    label["full"] = "full size"; label["locked"] = "tiled"
+    icon["off"] = "◎"; icon["overview"] = "⌖"; icon["preview"] = "▦"
+    icon["full"] = "▣"; icon["locked"] = "▦"
+    printf "{\"text\":\"%s  %s %d%%\",\"class\":\"%s\",\"tooltip\":\"%s · zoom %d%% · %d windows\\nscroll: step in/out · click: all the way\"}\n", icon[vf], label[vf], zoom, vf, label[vf], zoom, n
+  }'

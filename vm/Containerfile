@@ -1,0 +1,4 @@
+FROM docker.io/library/debian:trixie
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    dpkg-dev mmdebstrap e2fsprogs git mount parted python3-apt bmap-tools libarchive13t64 uuid-runtime \
+    arch-test qemu-user-static xz-utils wget pigz ca-certificates uidmap fdisk apt-utils dosfstools mtools qemu-utils && rm -rf /var/lib/apt/lists/*

@@ -1,0 +1,9 @@
+#!/bin/sh
+# Pancake session helpers, started by driftwm's autostart on the Reform image.
+B=/usr/local/share/pancake/bar
+waybar -c "$B/config.jsonc" -s "$B/style.css" &
+pancake-dock &
+dunst &
+lxpolkit &
+nm-applet --indicator &
+blueman-applet &

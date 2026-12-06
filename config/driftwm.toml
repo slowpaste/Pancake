@@ -1,0 +1,124 @@
+# Pancake: driftwm with a viewfinder, locked-shot tiling, and saved frames.
+# Canonical config for a real session (the Reform image installs it as
+# ~/.config/driftwm/config.toml). dev/run-driftwm-nested.sh derives the nested
+# dev config from it, swapping mod_key (GNOME keeps Super) and pointing the
+# background shader at the repo copy.
+mod_key = "super"
+
+# Session helpers (bar, notifications, applets) come from whichever
+# pancake-autostart is on PATH: vm/pancake/ for the image, dev/bin/ nested.
+autostart = ["pancake-autostart"]
+
+# Windows open at logout come back at login: each app relaunches and its
+# window takes its old place (default would leave blank stand-ins you have to
+# click to relaunch).
+[session]
+restore_windows = "relaunch"
+
+# The table: endless pastel swirls drawn by a shader in canvas coordinates
+# (config/wallpapers/pastel.glsl, installed here; the nested runner points at
+# the repo copy).
+[background]
+type = "shader"
+path = "/usr/local/share/pancake/wallpapers/pastel.glsl"
+
+# Going to a window means going to its shot. Activation, the dock, alt-tab
+# and center-window lock the window's shot in, tiled. Title-bar double-click,
+# maximize, fit and fill make the window a shot by itself (again: back to the
+# shot it came from). Minimize puts a tile back on the table. A close never
+# hands focus out of the shot. Zoom keys step the viewfinder. zoom-to-fit
+# (the mod key tapped alone) shows the whole table and toggles back.
+[navigation]
+shots = true
+
+# One big table, no preset places: the bar's numbers are the frames you save
+# (mod+shift+N), and mod+N brings that frame back, tiled.
+[navigation.bookmarks]
+
+# The viewfinder's zoom in percent (the mouse overview and the touchpad's
+# viewfinder stage). Lower shows more of the table around the frame. The tiled
+# preview sits halfway to full size, and the pinch stages move with it.
+[zoom]
+viewfinder = 60
+
+[keybindings]
+"mod+v" = "viewfinder toggle"
+# The mod key tapped by itself: zoom all the way out over the whole table;
+# tap again to go back into the shot you left.
+"mod" = "zoom-to-fit"
+# Sway-style tiling over a locked shot (the viewfinder at full size); outside
+# one the same keys fall back to focus-nearest / move-to-snap / grow-window.
+"mod+h" = "tile-focus left"
+"mod+j" = "tile-focus down"
+"mod+k" = "tile-focus up"
+"mod+l" = "tile-focus right"
+"mod+left" = "tile-focus left"
+"mod+down" = "tile-focus down"
+"mod+up" = "tile-focus up"
+"mod+right" = "tile-focus right"
+"mod+shift+h" = "tile-swap left"
+"mod+shift+j" = "tile-swap down"
+"mod+shift+k" = "tile-swap up"
+"mod+shift+l" = "tile-swap right"
+"mod+shift+left" = "tile-swap left"
+"mod+shift+down" = "tile-swap down"
+"mod+shift+up" = "tile-swap up"
+"mod+shift+right" = "tile-swap right"
+"mod+ctrl+h" = "tile-resize left"
+"mod+ctrl+j" = "tile-resize down"
+"mod+ctrl+k" = "tile-resize up"
+"mod+ctrl+l" = "tile-resize right"
+"mod+shift+space" = "tile-float"
+# One big table: frames saved by number instead of workspaces.
+"mod+1" = "frame-go 1"
+"mod+shift+1" = "frame-save 1"
+"mod+2" = "frame-go 2"
+"mod+shift+2" = "frame-save 2"
+"mod+3" = "frame-go 3"
+"mod+shift+3" = "frame-save 3"
+"mod+4" = "frame-go 4"
+"mod+shift+4" = "frame-save 4"
+"mod+5" = "frame-go 5"
+"mod+shift+5" = "frame-save 5"
+"mod+6" = "frame-go 6"
+"mod+shift+6" = "frame-save 6"
+"mod+7" = "frame-go 7"
+"mod+shift+7" = "frame-save 7"
+"mod+8" = "frame-go 8"
+"mod+shift+8" = "frame-save 8"
+"mod+9" = "frame-go 9"
+"mod+shift+9" = "frame-save 9"
+"mod+shift+equal" = "frame-save"
+"mod+shift+minus" = "frame-forget"
+
+# The dock's app grid (GNOME's Show Apps)
+"mod+a" = "spawn pancake-dock --apps"
+
+# Display scale: steps through 100–200%, remembered per monitor (also on the
+# bar: click goes round them, right-click down, middle-click back to the
+# [[outputs]] scale).
+"mod+ctrl+equal" = "output-scale up"
+"mod+ctrl+minus" = "output-scale down"
+"mod+ctrl+0" = "output-scale reset"
+
+# On the touchpad (driftwm's defaults): three fingers move the camera, two go
+# to apps, and the pointer is never taken. A 3-finger pinch settles into a
+# stage on release: tiled (full size, dock hidden), viewfinder (60%, the frame
+# in the middle), or the free map below 50%. In the tiled stage a 3-finger
+# swipe jumps to the nearest snug shot that way, at any angle.
+
+# Pancake's viewfinder on the mouse, as in the prototype: wheel down zooms out
+# to the overview, where the mouse steers the frame; wheel up tiles what is in
+# it, then shows it full size. Right or middle click goes all the way.
+# On empty canvas plain; over windows hold the modifier.
+[mouse.on-canvas]
+"wheel-scroll" = "none"
+"wheel-up" = "viewfinder in"
+"wheel-down" = "viewfinder out"
+"right" = "viewfinder toggle"
+"middle" = "viewfinder toggle"
+
+[mouse.anywhere]
+"mod+wheel-scroll" = "none"
+"mod+wheel-up" = "viewfinder in"
+"mod+wheel-down" = "viewfinder out"

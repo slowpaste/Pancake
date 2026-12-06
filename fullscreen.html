@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Magnetic desktop prototype</title>
+<style>
+:root{--text-primary:#1a1a1a;--text-secondary:#666;--text-muted:#888;--text-accent:#185FA5;--text-warning:#854F0B;
+--bg-neutral:#f1efe8;--bg-accent:#E6F1FB;--bg-warning:#FAEEDA;--surface-0:#f5f5f3;--surface-2:#fff;
+--border:rgba(0,0,0,.1);--border-strong:rgba(0,0,0,.2);--radius:8px}
+@media (prefers-color-scheme:dark){:root{--text-primary:#eee;--text-secondary:#aaa;--text-muted:#777;--text-accent:#85B7EB;--text-warning:#FAC775;
+--bg-neutral:#2a2a28;--bg-accent:#0C447C;--bg-warning:#633806;--surface-0:#191919;--surface-2:#1f1f1f;
+--border:rgba(255,255,255,.08);--border-strong:rgba(255,255,255,.2)}}
+body{font-family:system-ui,sans-serif;background:var(--surface-0);color:var(--text-primary);max-width:1100px;margin:24px auto;padding:0 16px}
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+input[type=range]{accent-color:#378ADD}
+</style>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#000;max-width:none;padding:0}
+#c{position:fixed;inset:0;width:100vw;height:100vh;display:block;touch-action:none;background:#0b0b0b}
+.card{background:var(--surface-2);color:var(--text-primary);border:0.5px solid var(--border-strong);border-radius:12px;padding:14px 18px;font-size:13px}
+#ui{position:fixed;top:12px;left:12px;width:300px;opacity:.95}
+#ui .row{display:flex;gap:8px;align-items:center;margin:4px 0;color:var(--text-secondary)}
+#ui input[type=range]{flex:1}#ui .row span{min-width:34px;color:var(--text-primary)}
+#hint{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none}
+#hint .card{pointer-events:auto;max-width:460px}
+#go{font:inherit;font-size:14px;padding:8px 20px;border-radius:8px;border:0;background:#378ADD;color:#fff;cursor:pointer}
+#note{display:none;position:fixed;top:12px;left:50%;transform:translateX(-50%);background:rgba(20,20,20,.85);color:#fff;border-radius:8px;padding:8px 14px;font-size:13px;max-width:80vw;z-index:5}
+#hint{z-index:10}#ui{z-index:6}
+#hud{position:fixed;left:12px;bottom:12px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;max-width:70vw;pointer-events:none;font-size:12px}
+#hud #lv{display:flex;gap:4px}
+#hud #lv span,#ph{background:rgba(20,20,20,.75);color:#ddd;border-radius:8px;padding:3px 8px;white-space:nowrap}
+#fit{flex-basis:100%;color:#bbb;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-shadow:0 1px 2px #000}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">
+<span id="lv"></span><span id="ph">60%</span>
+<div id="fit">Shot fit: –</div>
+</div>
+<div id="hint"><div class="card">
+<div style="font-size:20px;font-weight:500;margin-bottom:6px">Magnetic desktop</div>
+<div style="color:var(--text-secondary);margin-bottom:14px;line-height:1.6">Goes fullscreen and captures the mouse so it can't leave the desktop.<br>
+Mouse wheel: 1 click tiles the shot, 2 clicks go to full size, scroll out on a title bar.<br>
+Touchpad: slide two fingers to pan, pinch to zoom.<br>Overview: hold the left button to pick up the window under the crosshair; wheel while holding steps through sizes. Touchpad map: drag a window to move it, its edges to resize; sizes and edges snap gently.<br>Right-click (or middle/three-finger click) toggles all the way in and out.<br>Press Esc to get the cursor back and change settings.</div>
+<button id="go" type="button">Start</button> <span style="color:var(--text-muted);font-size:12px;margin-left:8px">or click anywhere / press Enter</span>
+</div></div>
+<div id="note"></div>
+<div id="ui" class="card">
+<div class="row"><label><input type="checkbox" id="ip" checked> Intent prediction</label><label><input type="checkbox" id="gt" checked> Show assist target</label></div>
+<div class="row">Desktop size<input type="range" id="k" min="2" max="4" step="0.5" value="3"><span id="ko">3×</span></div>
+<div class="row">Max zoom-out<input type="range" id="zo" min="0.4" max="0.85" step="0.05" value="0.6"><span id="zoo">60%</span></div>
+<div class="row">Aim assist<input type="range" id="s" min="0" max="1" step="0.05" value="0.6"><span id="so">0.60</span></div>
+<div class="row">Snug-fit preference<input type="range" id="u" min="0" max="1" step="0.05" value="0.7"><span id="uo">0.70</span></div>
+</div>
+<script>
+const cv=document.getElementById('c'),ctx=cv.getContext('2d');
+let W=0,H=600,dpr=devicePixelRatio||1;
+function size(){W=cv.clientWidth;H=cv.clientHeight;cv.width=W*dpr;cv.height=H*dpr;ctx.setTransform(dpr,0,0,dpr,0,0)}
+size();
+const $=id=>document.getElementById(id);
+let K=3,S=.6,ZO=.6,TH=.5,LC=.5,U=.7;
+const bind=(id,o,fn,fmt)=>{$(id).oninput=e=>{fn(+e.target.value);$(o).textContent=fmt(+e.target.value)}};
+bind('k','ko',v=>{K=v;layout()},v=>v+'×');bind('s','so',v=>S=v,v=>v.toFixed(2));
+bind('zo','zoo',v=>ZO=v,v=>Math.round(v*100)+'%');bind('u','uo',v=>U=v,v=>v.toFixed(2));
+const LV=['Overview','Tiled preview','Full size','Touchpad map'];
+$('lv').innerHTML=LV.map((n,i)=>'<span id="lv'+i+'" style="font-size:12px;padding:3px 8px;border-radius:var(--radius);border:0.5px solid var(--border);white-space:nowrap">'+n+'</span>').join('');
+const Z=[
+{n:'Coding',c:'#7F77DD',s:[1,1],w:[['Editor',-.20,0,.52,.86],['Terminal',.27,.22,.38,.42,1],['Preview',.27,-.22,.38,.42]]},
+{n:'Research',c:'#1D9E75',s:[2,1],w:[['API docs',-.29,0,.34,.86],['Browser',.18,-.15,.56,.56],['Scratch notes',.05,.29,.30,.28]]},
+{n:'Communication',c:'#378ADD',s:[0,1],w:[['Mail',-.24,0,.44,.86],['Team chat',.23,-.18,.46,.50],['Calendar',.23,.26,.46,.34]]},
+{n:'Planning',c:'#BA7517',s:[1,0],w:[['Task board',-.15,0,.50,.76],['Roadmap',.28,-.19,.32,.38],['Meeting notes',.28,.20,.32,.36]]},
+{n:'Design',c:'#D4537E',s:[1,2],w:[['Mockups',-.13,0,.66,.86],['Assets',.34,0,.24,.86]]},
+{n:'Utilities',c:'#888780',s:[0,2],w:[['Files',-.21,-.05,.42,.60],['System monitor',.19,-.145,.34,.41,1],['Music',.16,.165,.28,.17]]},
+{n:'Pile',c:'#5F7A8A',s:[2,0],w:[['Draft',-.06,-.05,.46,.56],['Spec',-.02,-.01,.46,.56],['Notes',.02,.03,.46,.56],['Inbox',.06,.07,.46,.56]]}];
+let drag=null,wins=[],zones=[],lock=null,lockOff=[0,0],lockT=0,panOff=[0,0],tgtF=null,cache=new Map();
+let L=0,Ld=0,vL=0,full=false,captured=false,lastWheel=0,flash=0,notchPx=100,tp=false;
+let fx=0,fy=0,vfx=0,vfy=0;
+let mode='wheel',cz=.6,cvx=0,cvy=0,lzt=.6,lvx=0,lvy=0,mp=0,scz=.6,sccx=0,sccy=0;
+function layout(){drag=null;wins=[];zones=[];lock=null;L=Ld=vL=0;full=captured=false;panOff=[0,0];cache.clear();
+const N=Math.max(1,Math.floor(K)),cw=W*K/N,ch=H*K/N,used=new Set();
+for(const z of Z){let c=Math.round(z.s[0]*(N-1)/2),r=Math.round(z.s[1]*(N-1)/2);
+if(used.has(c+','+r)){let b=null,bd=1e9;for(let i=0;i<N;i++)for(let j=0;j<N;j++){if(used.has(i+','+j))continue;const d=(i-c)**2+(j-r)**2;if(d<bd){bd=d;b=[i,j]}}if(!b)continue;[c,r]=b}
+used.add(c+','+r);const cx=(c+.5)*cw,cy=(r+.5)*ch;zones.push({n:z.n,x:cx-.46*W,y:cy-.43*H-8});
+for(const [nm,ox,oy,w,h,dk] of z.w)wins.push({hx:cx+(ox-w/2)*W,hy:cy+(oy-h/2)*H,w:w*W,h:h*H,p:0,name:nm,c:z.c,dark:!!dk,sel:false,a:1,dx:0,dy:0,dw:0,dh:0,bh:22})}
+wins.forEach((w,i)=>{w.i=i;w.z=i});
+fx=(K*W-W)/2;fy=(K*H-H)/2;vfx=vfy=0}
+function clampCam(){const vw=W/cz,vh=H/cz,cx=Math.max(W/2,Math.min(K*W-W/2,cvx+vw/2)),cy=Math.max(H/2,Math.min(K*H-H/2,cvy+vh/2));cvx=cx-vw/2;cvy=cy-vh/2}
+function enterMap(){mode='map';for(const w of wins){w.ux=w.dx/lzt+lvx;w.uy=w.dy/lzt+lvy;w.uw=w.dw/lzt;w.uh=w.dh/lzt;w.ua=w.a}cz=Math.max(ZO,lzt);cvx=lvx;cvy=lvy;clampCam();scz=cz;sccx=cvx+W/(2*cz);sccy=cvy+H/(2*cz);captured=false;full=false;L=Ld=vL=0;lock=null;tgtF=null}
+function exitMap(){mode='wheel';prx=null;mp=0;for(const w of wins){w.sel=false;w.ux=undefined}const cxw=cvx+W/cz/2,cyw=cvy+H/cz/2;fx=Math.max(0,Math.min(K*W-W,cxw-W/2));fy=Math.max(0,Math.min(K*H-H,cyw-H/2));vfx=vfy=0;
+const rX=Math.max(0,Math.min(1,(mx/W-.06)/.88))*(K*W-W),rY=Math.max(0,Math.min(1,(my/H-.06)/.88))*(K*H-H);panOff=[fx-rX,fy-rY];
+Ld=Math.max(0,Math.min(2,2*(1-Math.log(cz)/Math.log(ZO))));L=0;vL=0}
+layout();
+addEventListener('resize',()=>{if(Math.abs(cv.clientWidth-W)>1||Math.abs(cv.clientHeight-H)>1){size();layout()}});
+let mx=W/2,my=H/2,lmx=mx,lmy=my,dx=0,dy=0,peak=0,phase='idle';
+const locked=()=>document.pointerLockElement===cv;
+cv.onmousemove=e=>{if(locked()){mx=Math.max(0,Math.min(W-1,mx+e.movementX));my=Math.max(0,Math.min(H-1,my+e.movementY))}else{const r=cv.getBoundingClientRect();mx=e.clientX-r.left;my=e.clientY-r.top}};
+let started=false;
+function note(t){const n=$('note');n.textContent=t;n.style.display=t?'block':'none'}
+function start(){started=true;$('hint').style.display='none';note('');
+try{const fs=document.documentElement.requestFullscreen;if(fs&&!document.fullscreenElement){const r=fs.call(document.documentElement);if(r&&r.catch)r.catch(()=>note('Fullscreen was blocked. Press F11 for fullscreen.'))}}catch(_){}
+try{const r=cv.requestPointerLock&&cv.requestPointerLock();if(r&&r.catch)r.catch(lockFail)}catch(_){lockFail()}}
+function lockFail(){note("Mouse capture is blocked here, so the cursor can still leave the edge. Download this file and open it directly in Chrome, Edge or Firefox.")}
+document.addEventListener('pointerlockerror',lockFail);
+$('go').addEventListener('click',e=>{e.stopPropagation();start()});
+cv.addEventListener('mousedown',()=>{if(!locked())start()});
+addEventListener('keydown',e=>{if(!locked()&&(e.key==='Enter'||e.key===' ')){e.preventDefault();start()}});
+document.addEventListener('pointerlockchange',()=>{const on=locked();$('ui').style.display=on?'none':'block';if(on)note('');else if(started)note('Mouse released. Click the desktop to capture it again.')});
+function hitWin(){for(let i=wins.length-1;i>=0;i--){const w=wins[i];if(w.a<.5)continue;if(mx>w.dx&&mx<w.dx+w.dw&&my>w.dy&&my<w.dy+w.dh)return w}return null}
+function atWorld(x,y){for(let i=wins.length-1;i>=0;i--){const w=wins[i];if(x>w.hx&&x<w.hx+w.w&&y>w.hy&&y<w.hy+w.h)return w}return null}
+// ---- tabletop: drag/resize with gentle snapping to preset sizes ----
+const GP=8,FRX=[1/4,1/3,1/2,2/3,3/4,1],FRY=[1/3,1/2,2/3,1],FRXN=['¼','⅓','½','⅔','¾','1'],FRYN=['⅓','½','⅔','1'];
+const SIZES=[[1/3,1/2],[1/2,1/2],[1/3,1],[1/2,1],[2/3,1],[1,1]];
+const pre=(f,T)=>f*(T-GP)-GP; // n tiles of 1/n plus gaps fill a screen exactly
+const canDrag=()=>typeof locked!=='function'||locked();
+function snapThr(){return Math.max(12/Math.max(.3,lzt),.02*W)}
+function snapTo(v,cands,thr){let b=v,bd=thr;for(const c of cands){const d=Math.abs(c-v);if(d<bd){bd=d;b=c}}return b}
+function others(w,ax){return wins.filter(o=>o!==w&&(ax==='x'?Math.abs(o.hy+o.h/2-w.hy-w.h/2)<(o.h+w.h)/2+H*.25:Math.abs(o.hx+o.w/2-w.hx-w.w/2)<(o.w+w.w)/2+W*.25))}
+function gridC(T,n){const a=[];for(let c=0;c<=Math.ceil(n);c++)a.push(c*T);return a}
+// candidate positions for a window's near (start) and far (end) edge on one axis
+function edgeC(w,ax){const T=ax==='x'?W:H,n=K,os=others(w,ax),P=ax==='x'?o=>[o.hx,o.hx+o.w]:o=>[o.hy,o.hy+o.h];
+const st=[],en=[];for(const g of gridC(T,n)){st.push(g+GP);en.push(g-GP)}
+for(const o of os){const [a,b]=P(o);st.push(a,b+GP);en.push(b,a-GP)}return{st,en}}
+function moveSnap(w,x,y){const t=snapThr(),cx=edgeC(w,'x'),cy=edgeC(w,'y');
+const sx=snapTo(x,[...cx.st,...cx.en.map(e=>e-w.w)],t),sy=snapTo(y,[...cy.st,...cy.en.map(e=>e-w.h)],t);
+w.hx=cl(sx,0,K*W-w.w);w.hy=cl(sy,0,K*H-w.h)}
+function resizeSnap(w,e,px,py){const t=snapThr(),mnW=.15*W,mnH=.15*H;
+if(e.r||e.l){const c=edgeC(w,'x');
+if(e.r){const v=snapTo(px,[...c.en,...FRX.map(f=>w.hx+pre(f,W))],t);w.w=cl(v-w.hx,mnW,K*W-w.hx)}
+else{const R=w.hx+w.w,v=snapTo(px,[...c.st,...FRX.map(f=>R-pre(f,W))],t),x=cl(v,0,R-mnW);w.w=R-x;w.hx=x}}
+if(e.b||e.t){const c=edgeC(w,'y');
+if(e.b){const v=snapTo(py,[...c.en,...FRY.map(f=>w.hy+pre(f,H))],t);w.h=cl(v-w.hy,mnH,K*H-w.hy)}
+else{const B=w.hy+w.h,v=snapTo(py,[...c.st,...FRY.map(f=>B-pre(f,H))],t),y=cl(v,0,B-mnH);w.h=B-y;w.hy=y}}}
+function sizeName(w){const fx=FRX.findIndex(f=>Math.abs(w.w-pre(f,W))<1),fy=FRY.findIndex(f=>Math.abs(w.h-pre(f,H))<1);
+return(fx<0?'':FRXN[fx]+' wide')+(fx>=0&&fy>=0?' · ':'')+(fy<0?'':FRYN[fy]+' tall')}
+function toFront(w){wins.splice(wins.indexOf(w),1);wins.push(w);wins.forEach((o,k)=>o.z=k)}
+function stepSize(st){const w=drag.w,cur=w.w*w.h,ar=SIZES.map(([a,b])=>pre(a,W)*pre(b,H));
+// first preset strictly bigger/smaller than now, then further steps
+let k=st>0?ar.findIndex(v=>v>cur*1.01):ar.map((v,i)=>v<cur*.99?i:-1).filter(i=>i>=0).pop();
+if(k===undefined||k<0)k=st>0?SIZES.length-1:0;else k=cl(k+(st>0?st-1:st+1),0,SIZES.length-1);
+const nw=pre(SIZES[k][0],W),nh=pre(SIZES[k][1],H);drag.gx*=nw/w.w;drag.gy*=nh/w.h;w.w=nw;w.h=nh;cache.clear()}
+function edgesAt(w){const e=7,l=mx-w.dx<e,r=w.dx+w.dw-mx<e,t=my-w.dy<4,b=w.dy+w.dh-my<e;return(l||r||t||b)?{l,r,t,b}:null}
+function edgeCursor(e){if(!e)return'grab';const d=(e.t||e.b)&&(e.l||e.r);return d?((e.t&&e.l)||(e.b&&e.r)?'nwse-resize':'nesw-resize'):(e.l||e.r)?'ew-resize':'ns-resize'}
+function drop(){if(!drag)return;drag=null;cache.clear()}
+addEventListener('mouseup',e=>{if(e.button===0)drop()});
+cv.addEventListener('mousedown',e=>{if(e.button!==0||!canDrag())return;
+if(mode==='wheel'&&!captured&&Ld<.05){const w=atWorld(fx+W/2,fy+H/2);if(!w)return;e.preventDefault();toFront(w);
+drag={w,kind:'carry',gx:fx+W/2-w.hx,gy:fy+H/2-w.hy,acc:0};return}
+if(mode==='map'&&mp<.02){const w=hitWin();if(!w)return;e.preventDefault();toFront(w);const ed=edgesAt(w);
+drag=ed?{w,kind:'resize',e:ed}:{w,kind:'move',ox:lvx+mx/lzt-w.hx,oy:lvy+my/lzt-w.hy}}});
+let lastEvT=0,prx=null,pry=null;
+function assist(ix,iy,curX,curY){const mv=Math.hypot(ix,iy);if(!mv||!tgtF||S<=0)return[ix,iy];
+const ex=tgtF[0]-curX,ey=tgtF[1]-curY,dist=Math.hypot(ex,ey),g=1-.6*S*Math.exp(-((dist/(.12*W))**2));
+let ax=ix*g,ay=iy*g;const mg=Math.min(dist,.45*S*mv);if(dist>.5){ax+=ex/dist*mg;ay+=ey/dist*mg}return[ax,ay]}
+function toggleZoom(){
+if(mode==='map'){const c0=cvx+W/(2*cz),c1=cvy+H/(2*cz);cz=cz>=.97?ZO:1;cvx=c0-W/(2*cz);cvy=c1-H/(2*cz);clampCam()}
+else{L=L>=1.5?0:2;lastWheel=performance.now()}}
+cv.addEventListener('mousedown',e=>{if(e.button===1||e.button===2){e.preventDefault();drop();toggleZoom()}});
+cv.addEventListener('contextmenu',e=>e.preventDefault());
+cv.addEventListener('auxclick',e=>{if(e.button===1)e.preventDefault()});
+function zoomAt(f){const nz=Math.max(ZO,Math.min(1,cz*f)),wx=cvx+mx/cz,wy=cvy+my/cz;cz=nz;cvx=wx-mx/cz;cvy=wy-my/cz;clampCam()}
+let gs0=1;
+addEventListener('gesturestart',e=>{e.preventDefault();gs0=1;if(mode!=='map')enterMap()},{passive:false});
+addEventListener('gesturechange',e=>{e.preventDefault();const f=e.scale/gs0;gs0=e.scale;if(mode!=='map')enterMap();zoomAt(f)},{passive:false});
+addEventListener('gestureend',e=>e.preventDefault(),{passive:false});
+function isTouchpad(e,a,wd,gapStart){
+if(e.ctrlKey)return true;
+if(e.deltaMode!==0)return false;
+if(e.deltaX!==0)return true;
+if(!Number.isInteger(e.deltaY))return true;
+if(wd&&wd===-3*e.deltaY&&a<50)return true;
+if(a<40)return true;
+const wheelLike=a>=50&&(!wd||Math.abs(wd)%120===0);
+if(mode==='map')return !(wheelLike&&gapStart);
+return !wheelLike}
+cv.addEventListener('wheel',e=>{e.preventDefault();
+const wd=e.wheelDeltaY,a=Math.abs(e.deltaY),now0=performance.now(),gapStart=now0-lastEvT>220;lastEvT=now0;
+const trackpad=isTouchpad(e,a,wd,gapStart);
+if(drag){if(drag.kind==='carry'){let st;if(trackpad){drag.acc-=e.deltaY/60;st=Math.trunc(drag.acc);drag.acc-=st}else{const c=wd&&Math.abs(wd)>=120&&wd%120===0?Math.abs(wd)/120:Math.max(1,Math.round(a/Math.min(notchPx,a||1)));st=(e.deltaY<0?1:-1)*c}if(st)stepSize(st)}return}
+if(trackpad){if(mode!=='map')enterMap();
+if(e.ctrlKey){zoomAt(Math.exp(-e.deltaY*.012));if(e.deltaX)cvx+=e.deltaX/cz}
+else{const f0x=cvx+(W/cz-W)/2,f0y=cvy+(H/cz-H)/2,a=assist(e.deltaX/cz,e.deltaY/cz,f0x,f0y);cvx+=a[0];cvy+=a[1]}
+clampCam();return}
+if(!e.deltaY)return;
+if(mode==='map')exitMap();
+const h=hitWin(),onBar=!!h&&my<h.dy+h.bh;
+if(e.deltaY>0&&full&&!onBar){flash=50;return}
+const dir=e.deltaY<0?1:-1;let clicks;
+if(e.deltaMode===1)clicks=Math.max(1,Math.round(a/3));
+else if(e.deltaMode===2)clicks=Math.max(1,Math.round(a));
+else if(wd&&Math.abs(wd)>=120&&wd%120===0)clicks=Math.abs(wd)/120;
+else{notchPx=Math.min(notchPx,a);clicks=Math.max(1,Math.round(a/notchPx))}
+L=Math.max(0,Math.min(2,Math.round(L)+dir*clicks));
+lastWheel=performance.now()},{passive:false});
+function vis(x,y,w,h,px,py){const ix=Math.max(0,Math.min(x+w,px+W)-Math.max(x,px)),iy=Math.max(0,Math.min(y+h,py+H)-Math.max(y,py));return ix*iy/(w*h)}
+function inShot(w){return vis(w.hx,w.hy,w.w,w.h,fx,fy)>=TH}
+const cl=(v,a,b)=>Math.max(a,Math.min(b,v));
+function capture(){const sel=[],h=atWorld(fx+W/2,fy+H/2);
+for(const w of wins){w.sel=inShot(w)||w===h;
+if(w.sel){const x=w.hx-fx,y=w.hy-fy;w.kx=Math.max(0,x);w.ky=Math.max(0,y);w.kw=Math.min(W,x+w.w)-w.kx;w.kh=Math.min(H,y+w.h)-w.ky;sel.push(w)}}
+captured=true;lock=null;if(sel.length)tile(sel,8,8,W-16,H-16)}
+function tile(items,bx,by,bw,bh){if(items.length===1){const o=items[0];o.tx=bx;o.ty=by;o.tw=bw;o.th=bh;return}
+let best=null;const n=items.length,zz=o=>o.z??(o.w?o.w.z:0);
+for(const ax of['x','y']){const P=ax==='x'?o=>[o.kx,o.kx+o.kw]:o=>[o.ky,o.ky+o.kh];
+// spatial order first; exact ties (a perfect pile) fall back to stacking order, top window first
+const s=[...items].sort((a,b)=>{const A=P(a),B=P(b);return(A[0]+A[1])-(B[0]+B[1])||zz(b)-zz(a)});
+for(let i=1;i<n;i++){const A=s.slice(0,i),B=s.slice(i);
+const aS=Math.min(...A.map(o=>P(o)[0])),aE=Math.max(...A.map(o=>P(o)[1])),bS=Math.min(...B.map(o=>P(o)[0])),bE=Math.max(...B.map(o=>P(o)[1]));
+const la=aE-aS,lb=bE-bS,ov=cl((aE-bS)/Math.max(1,Math.min(la,lb)),0,1);// 0 = clear gap, 1 = fully piled
+const Ln=ax==='x'?bw:bh,sc=(bS-aE)/Ln+((ax==='x')===(bw>bh)?.03:0)-.04*Math.abs(2*i-n)/n*ov;
+if(!best||sc>best.sc+1e-9){const re=la/(la+lb);best={sc,ax,A,B,r:cl(re+(i/n-re)*ov,.25,.75)}}}}
+const g=8;
+if(best.ax==='x'){const w1=(bw-g)*best.r;tile(best.A,bx,by,w1,bh);tile(best.B,bx+w1+g,by,bw-g-w1,bh)}
+else{const h1=(bh-g)*best.r;tile(best.A,bx,by,bw,h1);tile(best.B,bx,by+h1+g,bw,bh-g-h1)}}
+function snug(set){const key=set.map(w=>w.i).join(',');if(cache.has(key))return cache.get(key);
+const it=set.map(w=>({kx:w.hx,ky:w.hy,kw:w.w,kh:w.h,w}));tile(it,8,8,W-16,H-16);
+let d=0;for(const o of it)d+=Math.abs(Math.log(o.tw/o.w.w))+Math.abs(Math.log(o.th/o.w.h));
+const v=Math.exp(-1.6*d/it.length);cache.set(key,v);return v}
+function shotScore(px,py,cx,cy,detail){let sc=0,cover=0,sx=0,sy=0,sw=0;const set=[];
+for(const w of wins){const v=vis(w.hx,w.hy,w.w,w.h,px,py);if(!v)continue;
+const ddx=w.hx+w.w/2-cx,ddy=w.hy+w.h/2-cy,wt=Math.exp(-(ddx*ddx+ddy*ddy)/(W*W*1.2))*(1+3*w.p);
+if(v>=.999){sc+=1.2*wt;cover+=w.w*w.h;set.push(w);sx+=(w.hx+w.w/2)*wt;sy+=(w.hy+w.h/2)*wt;sw+=wt}
+else sc-=wt*Math.min(v,1-v)*2*(.6+U)}
+const cov=Math.min(1,cover/(W*H));let sn=0;
+if(set.length){sn=snug(set);const scx=sx/sw-cx,scy=sy/sw-cy,prox=Math.exp(-(scx*scx+scy*scy)/(W*W*1.2));
+sc+=prox*(1+3*U)*cov*(.4+1.6*sn)+U*1.5*prox*cov*cov*sn}
+if(detail)return{cov,sn,n:set.length};return sc}
+function target(rx,ry){const cx=rx+W/2,cy=ry+H/2,R=W*.5*S+1,mxX=K*W-W,mxY=K*H-H,m=8;
+const xs=[],ys=[];for(let i=-8;i<=8;i++){xs.push(rx+i*R/8);ys.push(ry+i*R/8)}
+for(const w of wins){for(const x of[w.hx-m,w.hx+w.w-W+m])if(Math.abs(x-rx)<=R)xs.push(x);for(const y of[w.hy-m,w.hy+w.h-H+m])if(Math.abs(y-ry)<=R)ys.push(y)}
+let best=[rx,ry],bs=shotScore(rx,ry,cx,cy);
+for(const px of xs){if(px<0||px>mxX)continue;for(const py of ys){if(py<0||py>mxY)continue;
+const sc=shotScore(px,py,cx,cy)-((px-rx)**2+(py-ry)**2)/(R*R)*.55;if(sc>bs){bs=sc;best=[px,py]}}}
+return best}
+function predict(cx,cy,sp){const n=Math.hypot(dx,dy)||1,ux=dx/n,uy=dy/n;let sum=0;
+for(const w of wins){const x=w.hx,y=w.hy;
+if(cx>x&&cx<x+w.w&&cy>y&&cy<y+w.h){w.raw=sp>1?.3:3;sum+=w.raw;continue}
+const tx=x+w.w/2-cx,ty=y+w.h/2-cy,d=Math.hypot(tx,ty)||1;
+const ang=Math.acos(Math.max(-1,Math.min(1,(tx*ux+ty*uy)/d))),half=Math.atan(Math.min(w.w,w.h)*.5/d);
+const a=Math.max(0,ang-half);w.raw=sp<.8?0:Math.exp(-a*a/.12)*Math.exp(-d/(W*1.4));sum+=w.raw}
+for(const w of wins){const t=sum>.02?w.raw/sum:0;w.p+=(t-w.p)*.25}}
+function css(n){return getComputedStyle(document.body).getPropertyValue(n).trim()||'#888'}
+function rr(x,y,w,h,r){ctx.beginPath();ctx.roundRect(x,y,w,h,r)}
+let fitT=0;
+function setText(el,t){if(el.textContent!==t)el.textContent=t}
+function frame(){
+const IP=$('ip').checked,now=performance.now();
+if(mode!=='map'){
+if(now-lastWheel>180){const tgt=full?(L>1.7?2:L>.5?1:0):(L>1.3?2:L>=.5?1:0);L+=(tgt-L)*.3;if(Math.abs(tgt-L)<.002)L=tgt}
+vL+=(L-Ld)*.055;vL*=.74;Ld=cl(Ld+vL,0,2);if(Math.abs(L-Ld)<.001&&Math.abs(vL)<.001){Ld=L;vL=0}
+const rawX=cl((mx/W-.06)/.88,0,1)*(K*W-W),rawY=cl((my/H-.06)/.88,0,1)*(K*H-H);
+if(!captured&&L>.02)capture();
+full=captured&&L===2&&Ld===2;
+if(captured&&L===0&&Ld<.003){captured=false;prx=null;Ld=0;vL=0;for(const w of wins)w.sel=false;panOff=[fx-rawX,fy-rawY];cache.clear()}
+const ix=mx-lmx,iy=my-lmy;lmx=mx;lmy=my;dx=dx*.7+ix*.3;dy=dy*.7+iy*.3;const sp=Math.hypot(dx,dy);
+peak=Math.max(peak*.96,sp);phase=sp<.6?'idle':(sp>=peak*.65?'ballistic':'corrective');
+if(!captured){
+const cx=fx+W/2,cy=fy+H/2;
+if(IP)predict(cx,cy,sp);else for(const w of wins)w.p=0;
+if(prx===null){prx=rawX;pry=rawY}
+const dRx=rawX-prx,dRy=rawY-pry,mv=Math.hypot(dRx,dRy);prx=rawX;pry=rawY;
+let dX=cl(rawX+panOff[0],0,K*W-W),dY=cl(rawY+panOff[1],0,K*H-H);
+if(S>0&&!drag){tgtF=target(dX,dY);const a=assist(dRx,dRy,dX,dY);panOff[0]+=a[0]-dRx;panOff[1]+=a[1]-dRy;
+const dd=Math.hypot(tgtF[0]-dX,tgtF[1]-dY);if(mv>0&&dd>.2*W){const k=1-Math.min(.1,mv/W);panOff[0]*=k;panOff[1]*=k}}else tgtF=null;
+dX=cl(rawX+panOff[0],0,K*W-W);dY=cl(rawY+panOff[1],0,K*H-H);panOff=[dX-rawX,dY-rawY];
+fx+=(dX-fx)*.35;fy+=(dY-fy)*.35;
+if(drag&&drag.kind==='carry')moveSnap(drag.w,fx+W/2-drag.gx,fy+H/2-drag.gy);
+if(++fitT%6===0){const d=shotScore(fx,fy,fx+W/2,fy+H/2,true);setText($('fit'),d.n?'Shot fit: '+d.n+' whole · '+Math.round(d.cov*100)+'% filled · '+Math.round(d.sn*100)+'% snug':'Shot fit: no whole windows')}}
+else{lock=null;tgtF=null;drop();for(const w of wins)w.p*=.8}
+}
+let p,q,zt,vx,vy;
+if(mode==='map'){
+if(S>0)tgtF=target(cvx+(W/cz-W)/2,cvy+(H/cz-H)/2);else tgtF=null;
+const tcx=cvx+W/(2*cz),tcy=cvy+H/(2*cz);scz=Math.exp(Math.log(scz)+(Math.log(cz)-Math.log(scz))*.3);sccx+=(tcx-sccx)*.3;sccy+=(tcy-sccy)*.3;zt=scz;vx=sccx-W/(2*scz);vy=sccy-H/(2*scz);fx=sccx-W/2;fy=sccy-H/2;
+const s0=(ZO+1)/2,t0=cl((scz-s0)/(.97-s0),0,1);mp=t0*t0*(3-2*t0);p=q=mp;
+if(drag&&(drag.kind==='carry'||mp>.02))drop();
+if(drag){const wx=vx+mx/zt,wy=vy+my/zt;if(drag.kind==='move')moveSnap(drag.w,wx-drag.ox,wy-drag.oy);else resizeSnap(drag.w,drag.e,wx,wy)}
+if(mp>0){const h=atWorld(fx+W/2,fy+H/2),sel=[];for(const w of wins){w.sel=inShot(w)||w===h;if(w.sel){const x=w.hx-fx,y=w.hy-fy;w.kx=Math.max(0,x);w.ky=Math.max(0,y);w.kw=Math.min(W,x+w.w)-w.kx;w.kh=Math.min(H,y+w.h)-w.ky;sel.push(w)}}if(sel.length)tile(sel,8,8,W-16,H-16)}
+else for(const w of wins)w.sel=false;
+if(++fitT%6===0){const d=shotScore(fx,fy,fx+W/2,fy+H/2,true);setText($('fit'),'Touchpad · '+(d.n?d.n+' whole · '+Math.round(d.cov*100)+'% filled · '+Math.round(d.sn*100)+'% snug':'no whole windows in frame')+' · click the mouse wheel for the viewfinder')}}
+else{p=cl(Ld,0,1);q=cl(Ld-1,0,1);zt=Math.pow(ZO,1-Ld/2);vx=fx-(W/zt-W)/2;vy=fy-(H/zt-H)/2}
+lzt=zt;lvx=vx;lvy=vy;const bh0=Math.max(14,22*zt);
+for(const w of wins){let X=w.hx,Y=w.hy,WW=w.w,HH=w.h;
+if(mode==='map'){let tX=X,tY=Y,tW=WW,tH=HH,tA=1;if(w.sel&&mp>0){tX+=(fx+w.tx-tX)*mp;tY+=(fy+w.ty-tY)*mp;tW+=(w.tw-tW)*mp;tH+=(w.th-tH)*mp}else if(mp>0)tA=1-.85*mp;
+if(w.ux===undefined||(drag&&drag.w===w)){w.ux=tX;w.uy=tY;w.uw=tW;w.uh=tH;w.ua=tA}
+w.ux+=(tX-w.ux)*.3;w.uy+=(tY-w.uy)*.3;w.uw+=(tW-w.uw)*.3;w.uh+=(tH-w.uh)*.3;w.ua+=(tA-w.ua)*.3;
+w.dx=(w.ux-vx)*zt;w.dy=(w.uy-vy)*zt;w.dw=w.uw*zt;w.dh=w.uh*zt;w.bh=bh0;w.a=w.ua;continue}
+if(captured&&w.sel){X+=(fx+w.tx-X)*p;Y+=(fy+w.ty-Y)*p;WW+=(w.tw-WW)*p;HH+=(w.th-HH)*p;w.a=1}
+else w.a=captured?1-.85*p:1;
+w.dx=(X-vx)*zt;w.dy=(Y-vy)*zt;w.dw=WW*zt;w.dh=HH*zt;w.bh=bh0}
+const hb=full?hitWin():null,barHover=!!hb&&my<hb.dy+hb.bh;
+const hov=mode==='map'&&mp<.02&&!drag?hitWin():null;
+cv.style.cursor=mode==='map'?(drag?(drag.kind==='move'?'grabbing':edgeCursor(drag.e)):hov?edgeCursor(edgesAt(hov)):'default'):captured?(barHover?'ns-resize':'default'):'none';
+const lvl=mode==='map'?3:full?2:captured?(Ld>1.05?1.5:1):0;
+for(let i=0;i<4;i++){const el=$('lv'+i),a=Math.abs(lvl-i)<.6;el.style.background=a?'#378ADD':'rgba(20,20,20,.75)';el.style.color=a?'#fff':'#999'}
+const pl=$('ph'),ns=captured?wins.filter(w=>w.sel).length:wins.filter(inShot).length;
+setText(pl,mode==='map'?'Map · '+Math.round(cz*100)+'% · '+ns+(mp>.02?' tiling':' in shot'):flash>0?'Scroll out on a title bar':full?ns+' windows, full size':captured?Math.round(zt*100)+'% · '+ns+' tiled':Math.round(zt*100)+'% · '+ns+' in shot');if(flash>0)flash--;
+pl.style.background=flash>0?'#BA7517':'rgba(20,20,20,.75)';pl.style.color='#fff';
+const ts=css('--text-secondary'),tm=css('--text-muted'),bd=css('--border-strong'),sf=css('--surface-2'),s0=css('--surface-0'),bl=css('--border');
+ctx.globalAlpha=1;ctx.fillStyle='#0b0b0b';ctx.fillRect(0,0,W,H);
+const DX=-vx*zt,DY=-vy*zt,DW=W*K*zt,DH=H*K*zt;
+ctx.fillStyle=s0;ctx.fillRect(DX,DY,DW,DH);
+ctx.save();ctx.beginPath();ctx.rect(DX,DY,DW,DH);ctx.clip();ctx.globalAlpha=1-q;ctx.strokeStyle=bl;ctx.lineWidth=1;const gs=80*zt;
+for(let x=DX;x<DX+DW;x+=gs){ctx.beginPath();ctx.moveTo(x,DY);ctx.lineTo(x,DY+DH);ctx.stroke()}
+for(let y=DY;y<DY+DH;y+=gs){ctx.beginPath();ctx.moveTo(DX,y);ctx.lineTo(DX+DW,y);ctx.stroke()}
+ctx.globalAlpha=1-p;ctx.font='500 12px sans-serif';ctx.fillStyle=tm;for(const zn of zones)ctx.fillText(zn.n,(zn.x-vx)*zt,(zn.y-vy)*zt);ctx.restore();
+const order=[...wins.filter(w=>!w.sel),...wins.filter(w=>w.sel)];
+for(const w of order){const x=w.dx,y=w.dy,ww=w.dw,hh=w.dh,bh=w.bh;
+if(x>W+20||y>H+20||x+ww<-20||y+hh<-20)continue;ctx.globalAlpha=w.a;
+const rad=Math.max(4,8*Math.min(1,zt));
+ctx.fillStyle=w.dark?'#2C2C2A':sf;rr(x,y,ww,hh,rad);ctx.fill();ctx.strokeStyle=bd;ctx.stroke();
+ctx.fillStyle=w.c;ctx.beginPath();ctx.roundRect(x,y,ww,bh,[rad,rad,0,0]);ctx.fill();
+if(barHover&&w===hb){ctx.fillStyle='rgba(255,255,255,0.18)';ctx.beginPath();ctx.roundRect(x,y,ww,bh,[rad,rad,0,0]);ctx.fill()}
+ctx.save();ctx.beginPath();ctx.rect(x,y,ww,bh);ctx.clip();ctx.fillStyle='#fff';ctx.font='500 11px sans-serif';ctx.fillText(w.name,x+6+4*zt,y+bh/2+4);ctx.restore();
+const lh=Math.max(5,14*zt),lw=Math.max(1.5,4*zt);
+ctx.fillStyle=w.dark?'#5DCAA5':ts;const nl=Math.max(1,Math.min(30,Math.floor((hh-bh-12)/lh)));
+for(let l=0;l<nl;l++)ctx.fillRect(x+lh*.7+(w.name==='Editor'&&l%3?lh:0),y+bh+lh*.8+l*lh,Math.max(4,(ww-lh*2.4)*(.3+((l*37+w.name.length*13)%60)/100)),lw);
+if(drag&&drag.w===w){ctx.strokeStyle='#EF9F27';ctx.lineWidth=2;rr(x-3,y-3,ww+6,hh+6,rad+3);ctx.stroke();ctx.lineWidth=1;const sn=sizeName(w);if(sn){ctx.font='500 11px sans-serif';const tw2=ctx.measureText(sn).width;ctx.fillStyle='rgba(0,0,0,.6)';ctx.fillRect(x+ww/2-tw2/2-6,y+hh/2-10,tw2+12,20);ctx.fillStyle='#fff';ctx.fillText(sn,x+ww/2-tw2/2,y+hh/2+4)}}
+if(!captured&&inShot(w)&&!(mode==='map'&&mp>.05)){ctx.strokeStyle=w.c;ctx.lineWidth=1.5;rr(x-2,y-2,ww+4,hh+4,rad+2);ctx.stroke();ctx.lineWidth=1}}
+if(!captured&&tgtF&&$('gt').checked&&Math.hypot(tgtF[0]-fx,tgtF[1]-fy)>3){ctx.globalAlpha=.6;ctx.setLineDash([5,5]);ctx.strokeStyle='#EF9F27';ctx.lineWidth=1.5;
+ctx.strokeRect((tgtF[0]-vx)*zt,(tgtF[1]-vy)*zt,W*zt,H*zt);ctx.setLineDash([]);ctx.lineWidth=1}
+const va=1-q;
+if(va>.01){ctx.globalAlpha=va;
+const X=(fx-vx)*zt,Y=(fy-vy)*zt,FW=W*zt,FH=H*zt;
+ctx.fillStyle='rgba(0,0,0,'+(0.32+0.2*p)+')';ctx.fillRect(0,0,W,Y);ctx.fillRect(0,Y+FH,W,H-Y-FH);ctx.fillRect(0,Y,X,FH);ctx.fillRect(X+FW,Y,W-X-FW,FH);
+ctx.strokeStyle='rgba(255,255,255,0.35)';ctx.lineWidth=1;ctx.strokeRect(X,Y,FW,FH);
+const c=Math.min(FW,FH)*.1;
+const br=()=>{ctx.beginPath();
+ctx.moveTo(X,Y+c);ctx.lineTo(X,Y);ctx.lineTo(X+c,Y);
+ctx.moveTo(X+FW-c,Y);ctx.lineTo(X+FW,Y);ctx.lineTo(X+FW,Y+c);
+ctx.moveTo(X+FW,Y+FH-c);ctx.lineTo(X+FW,Y+FH);ctx.lineTo(X+FW-c,Y+FH);
+ctx.moveTo(X+c,Y+FH);ctx.lineTo(X,Y+FH);ctx.lineTo(X,Y+FH-c);ctx.stroke()};
+ctx.lineCap='square';ctx.strokeStyle='rgba(0,0,0,0.45)';ctx.lineWidth=4;br();ctx.strokeStyle='#fff';ctx.lineWidth=2;br();
+if(!captured){const cxp=X+FW/2,cyp=Y+FH/2,a=7;
+ctx.strokeStyle='rgba(0,0,0,0.45)';ctx.lineWidth=3;ctx.beginPath();ctx.moveTo(cxp-a,cyp);ctx.lineTo(cxp+a,cyp);ctx.moveTo(cxp,cyp-a);ctx.lineTo(cxp,cyp+a);ctx.stroke();
+ctx.strokeStyle=drag?'#EF9F27':'#fff';ctx.lineWidth=drag?2.5:1.5;ctx.stroke()}
+ctx.lineWidth=1;ctx.lineCap='butt';
+ctx.font='500 11px sans-serif';const lbl=Math.round(zt*100)+'%';ctx.fillStyle='rgba(0,0,0,0.5)';const tw=ctx.measureText(lbl).width;ctx.fillRect(X+6,Y+FH-22,tw+10,16);ctx.fillStyle='#fff';ctx.fillText(lbl,X+11,Y+FH-10)}
+ctx.globalAlpha=1;
+if(locked()&&(captured||mode==='map')){ctx.globalAlpha=1;ctx.beginPath();ctx.moveTo(mx,my);ctx.lineTo(mx,my+17);ctx.lineTo(mx+4.5,my+13);ctx.lineTo(mx+8,my+20);ctx.lineTo(mx+10.5,my+19);ctx.lineTo(mx+7,my+12);ctx.lineTo(mx+12.5,my+12);ctx.closePath();ctx.fillStyle='#fff';ctx.fill();ctx.strokeStyle='#000';ctx.lineWidth=1.2;ctx.stroke();ctx.lineWidth=1}
+requestAnimationFrame(frame)}
+frame();
+</script>
+</body>
+</html>

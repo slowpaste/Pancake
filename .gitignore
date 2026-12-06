@@ -1,0 +1,11 @@
+# Build output and VM images
+/vm/out/
+/bar/build/
+/target/
+result
+result-*
+# Generated / local
+/dev/driftwm-dev.toml
+/dev/*.log
+/dev/hostlibs/
+__pycache__/

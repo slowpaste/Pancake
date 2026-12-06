@@ -1,0 +1,10 @@
+#!/bin/sh
+# Nested dev session: a few standalone terminals, the bar from its container, the dock,
+# and the viewfinder overview once things are up.
+for _ in 1 2 3; do ptyxis -s & done
+"$(dirname "$0")/../../bar/run-nested.sh" "$WAYLAND_DISPLAY" &
+# The dock runs on the host (not in the bar's container) so it sees the host's
+# apps; it launches them through driftwm.
+pancake-dock &
+sleep 2
+driftwm msg action viewfinder out

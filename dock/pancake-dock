@@ -1,0 +1,818 @@
+#!/usr/bin/env python3
+"""Pancake dock: a GNOME-style dock along the bottom edge, plus an app grid.
+
+GTK4 + gtk4-layer-shell. Window state comes from driftwm's IPC
+(`driftwm msg --json subscribe`); clicks focus/close windows by id over the
+same socket, and apps are launched by the compositor (`action exec`), so they
+get the session's environment even when the dock itself runs elsewhere.
+
+  pancake-dock            run the dock (single instance)
+  pancake-dock --apps     toggle the app grid of the running dock
+
+Pinned apps live in $XDG_CONFIG_HOME/pancake/dock.json. Pin by dragging an app
+from the grid (or a running app, or a .desktop file) onto the dock, or from
+the right-click menu; drag a pinned icon along the dock to reorder it, or off
+the dock to unpin it.
+"""
+import ctypes
+import json
+import os
+import shlex
+import sys
+
+# gtk4-layer-shell must be loaded before libwayland-client (i.e. before Gtk).
+for _lib in ("libgtk4-layer-shell.so.0", "libgtk4-layer-shell.so"):
+    try:
+        ctypes.CDLL(_lib)
+        break
+    except OSError:
+        pass
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
+
+try:  # GLib >= 2.86 moved DesktopAppInfo to GioUnix
+    gi.require_version("GioUnix", "2.0")
+    from gi.repository import GioUnix  # noqa: E402
+    DesktopAppInfo = GioUnix.DesktopAppInfo
+except (ValueError, ImportError):
+    DesktopAppInfo = Gio.DesktopAppInfo
+
+try:
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gtk4LayerShell as LayerShell  # noqa: E402
+except (ValueError, ImportError):
+    LayerShell = None  # fine for `--apps`, which only talks to the running dock
+
+APP_ID = "org.pancake.Dock"
+DRAG_PREFIX = "pancake-app:"
+ICON_SIZE = 44
+GRID_ICON_SIZE = 72
+CONFIG_DIR = os.path.join(GLib.get_user_config_dir(), "pancake")
+CONFIG = os.path.join(CONFIG_DIR, "dock.json")
+DEFAULT_PINS = [
+    "org.mozilla.firefox.desktop", "firefox.desktop",
+    "org.gnome.Nautilus.desktop",
+    "org.gnome.Ptyxis.desktop",
+    "org.gnome.TextEditor.desktop",
+    "org.gnome.Settings.desktop",
+]
+FIELD_CODES = {"%f", "%F", "%u", "%U", "%d", "%D", "%n", "%N", "%k", "%v", "%m"}
+
+CSS = b"""
+window.pancake-dock, window.pancake-apps { background: transparent; }
+.dock {
+  background: alpha(#1e1e1e, 0.86);
+  border-radius: 22px;
+  padding: 6px 8px 4px 8px;
+  border: 1px solid alpha(white, 0.08);
+}
+.dock separator { background: alpha(white, 0.18); margin: 8px 4px; min-width: 1px; }
+.dock-item button {
+  padding: 4px; border-radius: 14px; background: transparent; border: none;
+  box-shadow: none; min-width: 0; min-height: 0;
+}
+.dock-item button:hover { background: alpha(white, 0.12); }
+.dock-item.dragging { opacity: 0.25; }
+.dock-placeholder { min-width: 52px; border-radius: 14px; background: alpha(white, 0.08); }
+.dot { min-width: 5px; min-height: 5px; border-radius: 3px; background: alpha(white, 0.55); }
+.dock-item.focused .dot { background: #ffbe6f; min-width: 12px; }
+.dock-item .dots { min-height: 5px; margin-top: 1px; }
+.apps-button image { color: white; }
+
+.apps { background: alpha(#141414, 0.94); padding: 28px 48px 16px 48px; }
+.apps searchentry { min-width: 380px; min-height: 34px; border-radius: 17px;
+  background: alpha(white, 0.10); color: white; margin-bottom: 24px; }
+.apps flowbox, .apps flowboxchild { background: transparent; padding: 0; }
+.app-tile { padding: 12px 6px; border-radius: 18px; background: transparent;
+  border: none; box-shadow: none; color: white; }
+.app-tile:hover, .app-tile:focus-visible { background: alpha(white, 0.12); }
+.app-tile label { font-size: 0.95em; }
+.apps .empty { color: alpha(white, 0.6); font-size: 1.2em; }
+.dock-menu button { padding: 6px 14px; }
+"""
+
+
+def driftwm(*args):
+    """Fire-and-forget `driftwm msg ...`."""
+    try:
+        Gio.Subprocess.new(["driftwm", "msg", *args], Gio.SubprocessFlags.STDOUT_SILENCE
+                           | Gio.SubprocessFlags.STDERR_SILENCE)
+    except GLib.Error as e:
+        print(f"pancake-dock: driftwm msg {' '.join(args)}: {e.message}", file=sys.stderr)
+
+
+def app_command(app, new_window=False):
+    """The Exec line of a desktop entry as a shell command (field codes dropped)."""
+    exec_line = app.get_string("Exec") or app.get_executable()
+    try:
+        argv = shlex.split(exec_line)
+    except ValueError:
+        argv = exec_line.split()
+    out = []
+    for a in argv:
+        if a in FIELD_CODES:
+            continue
+        if a == "%i":
+            icon = app.get_string("Icon")
+            if icon:
+                out += ["--icon", icon]
+            continue
+        out.append(a.replace("%c", app.get_name() or "").replace("%%", "%"))
+    if new_window:
+        actions = app.list_actions()
+        for name in ("new-window", "new_window", "NewWindow", "new-empty-window"):
+            if name in actions:
+                line = _action_exec(app, name)
+                if line:
+                    return line
+    cmd = shlex.join(out)
+    if app.get_boolean("Terminal"):
+        cmd = '${TERMINAL:-xdg-terminal-exec} -- ' + cmd
+    path = app.get_string("Path")
+    if path:
+        cmd = f"cd {shlex.quote(path)} && {cmd}"
+    return cmd
+
+
+def _action_exec(app, action):
+    kf = GLib.KeyFile()
+    try:
+        kf.load_from_file(app.get_filename(), GLib.KeyFileFlags.NONE)
+        line = kf.get_string(f"Desktop Action {action}", "Exec")
+    except GLib.Error:
+        return None
+    return shlex.join(a for a in shlex.split(line) if a not in FIELD_CODES)
+
+
+def launch(app, new_window=False):
+    cmd = app_command(app, new_window)
+    if cmd:
+        driftwm("action", "exec " + cmd)
+
+
+class Apps:
+    """Installed desktop entries, and matching of Wayland app_ids to them."""
+
+    def __init__(self, on_change):
+        self.on_change = on_change
+        self.monitor = Gio.AppInfoMonitor.get()
+        self.monitor.connect("changed", lambda *_: (self.reload(), self.on_change()))
+        self.reload()
+
+    def reload(self):
+        self.all = [a for a in Gio.AppInfo.get_all() if isinstance(a, DesktopAppInfo)]
+        self.by_id, self.by_key = {}, {}
+        for a in self.all:
+            did = a.get_id() or ""
+            self.by_id[did] = a
+            base = did[:-8] if did.endswith(".desktop") else did
+            for key in (base, base.split(".")[-1], a.get_startup_wm_class(),
+                        os.path.basename(a.get_executable() or "")):
+                if key:
+                    self.by_key.setdefault(key.lower(), a)
+        self.visible = sorted((a for a in self.all if a.should_show()),
+                              key=lambda a: (a.get_name() or "").lower())
+
+    def get(self, desktop_id):
+        if desktop_id in self.by_id:
+            return self.by_id[desktop_id]
+        if desktop_id.startswith("/") and os.path.exists(desktop_id):
+            try:
+                return DesktopAppInfo.new_from_filename(desktop_id)
+            except TypeError:
+                return None
+        return None
+
+    def for_window(self, app_id):
+        if not app_id:
+            return None
+        if app_id + ".desktop" in self.by_id:
+            return self.by_id[app_id + ".desktop"]
+        low = app_id.lower()
+        return self.by_key.get(low) or self.by_key.get(low.split(".")[-1])
+
+
+def app_key(app):
+    return app.get_id() or app.get_filename()
+
+
+class Dock(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.add_main_option("apps", ord("a"), GLib.OptionFlags.NONE, GLib.OptionArg.NONE,
+                             "Toggle the app grid", None)
+        self.window = None
+        self.grid = None
+        self.windows = []          # IPC window entries (non-widget)
+        self.last_focused = {}     # app key -> window id
+        self.signature = None
+        self.dragging = False      # don't rebuild under an active drag
+        self.rebuild_pending = False
+        self.placeholder = None
+        self.drag_source_key = None
+
+    # ---------- startup ----------
+    def do_command_line(self, cmdline):
+        opts = cmdline.get_options_dict().end().unpack()
+        self.activate()
+        if opts.get("apps"):
+            self.toggle_grid()
+        return 0
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        if LayerShell is None or not LayerShell.is_supported():
+            print("pancake-dock: needs gtk4-layer-shell and a layer-shell compositor",
+                  file=sys.stderr)
+            self.quit()
+            return
+        css = Gtk.CssProvider()
+        css.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.apps = Apps(self.apps_changed)
+        self.pinned = self.load_pins()
+        act = Gio.SimpleAction.new("show-apps", None)
+        act.connect("activate", lambda *_: self.toggle_grid())
+        self.add_action(act)
+        self.hold()
+
+    def do_activate(self):
+        if self.window is None and LayerShell is not None:
+            self.build_dock()
+            self.subscribe()
+
+    # ---------- pins ----------
+    def load_pins(self):
+        try:
+            with open(CONFIG) as f:
+                return list(json.load(f).get("pinned", []))
+        except FileNotFoundError:
+            pins = []
+            for d in DEFAULT_PINS:
+                a = self.apps.get(d)
+                if a and not (d.startswith("firefox") and "org.mozilla.firefox.desktop" in pins):
+                    pins.append(d)
+            self.pinned = pins
+            self.save_pins()
+            return pins
+        except (OSError, ValueError) as e:
+            print(f"pancake-dock: {CONFIG}: {e}", file=sys.stderr)
+            return []
+
+    def save_pins(self):
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        tmp = CONFIG + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"pinned": self.pinned}, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, CONFIG)
+
+    def pin(self, key, index=None):
+        if key in self.pinned:
+            old = self.pinned.index(key)
+            self.pinned.remove(key)
+            if index is not None and index > old:
+                index -= 1
+        if index is None or index > len(self.pinned):
+            index = len(self.pinned)
+        self.pinned.insert(index, key)
+        self.save_pins()
+        self.refresh(force=True)
+
+    def unpin(self, key):
+        if key in self.pinned:
+            self.pinned.remove(key)
+            self.save_pins()
+            self.refresh(force=True)
+
+    # ---------- window state from driftwm ----------
+    def subscribe(self):
+        try:
+            self.proc = Gio.Subprocess.new(["driftwm", "msg", "--json", "subscribe"],
+                                           Gio.SubprocessFlags.STDOUT_PIPE)
+        except GLib.Error as e:
+            print(f"pancake-dock: driftwm subscribe: {e.message}", file=sys.stderr)
+            GLib.timeout_add_seconds(2, lambda: self.subscribe() and False)
+            return
+        self.stream = Gio.DataInputStream.new(self.proc.get_stdout_pipe())
+        self.stream.read_line_async(GLib.PRIORITY_DEFAULT, None, self.on_line)
+
+    def on_line(self, stream, res):
+        try:
+            line, _ = stream.read_line_finish_utf8(res)
+        except GLib.Error:
+            line = None
+        if line is None:  # compositor gone or restarted: retry
+            self.windows = []
+            self.refresh()
+            GLib.timeout_add_seconds(2, lambda: self.subscribe() and False)
+            return
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            msg = None
+        state = msg.get("State") if isinstance(msg, dict) else None
+        if isinstance(state, dict) and "windows" in state:
+            self.windows = [w for w in state["windows"] if not w.get("is_widget")]
+            self.refresh()
+        stream.read_line_async(GLib.PRIORITY_DEFAULT, None, self.on_line)
+
+    def apps_changed(self):
+        if self.grid:
+            self.grid.dirty = True
+        self.refresh(force=True)
+
+    # ---------- model ----------
+    def items(self):
+        """[(key, app or None, label, [windows])] in dock order, plus pinned count."""
+        groups, order = {}, []
+        for w in sorted(self.windows, key=lambda w: w["id"]):
+            app = self.apps.for_window(w.get("app_id", ""))
+            key = app_key(app) if app else "wm:" + (w.get("app_id") or str(w["id"]))
+            if key not in groups:
+                groups[key] = (app, [])
+                order.append(key)
+            groups[key][1].append(w)
+            if w.get("is_focused"):
+                self.last_focused[key] = w["id"]
+        pinned = []
+        for key in self.pinned:
+            app = self.apps.get(key)
+            if app is None:
+                continue
+            pinned.append((key, app, app.get_name(), groups.get(key, (app, []))[1]))
+        running = []
+        for key in order:
+            if key in self.pinned:
+                continue
+            app, wins = groups[key]
+            label = app.get_name() if app else wins[0].get("app_id") or wins[0].get("title")
+            running.append((key, app, label, wins))
+        return pinned, running
+
+    def refresh(self, force=False):
+        if self.window is None:
+            return
+        pinned, running = self.items()
+
+        def sig(items):
+            return tuple((k, len(ws), any(w.get("is_focused") for w in ws),
+                          tuple(w.get("title", "") for w in ws)) for k, _, _, ws in items)
+        signature = (sig(pinned), sig(running))
+        if signature == self.signature and not force:
+            return
+        if self.dragging:
+            self.rebuild_pending = True
+            return
+        self.signature = signature
+        self.rebuild(pinned, running)
+
+    # ---------- dock UI ----------
+    def build_dock(self):
+        win = Gtk.ApplicationWindow(application=self, title="Pancake dock")
+        win.add_css_class("pancake-dock")
+        LayerShell.init_for_window(win)
+        LayerShell.set_namespace(win, "pancake-dock")
+        LayerShell.set_layer(win, LayerShell.Layer.TOP)
+        LayerShell.set_anchor(win, LayerShell.Edge.BOTTOM, True)
+        LayerShell.set_margin(win, LayerShell.Edge.BOTTOM, 6)
+        LayerShell.auto_exclusive_zone_enable(win)
+        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.NONE)
+
+        self.dock = Gtk.Box(spacing=2)
+        self.dock.add_css_class("dock")
+        self.pinned_box = Gtk.Box(spacing=2)
+        self.sep1 = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
+        self.running_box = Gtk.Box(spacing=2)
+        self.sep2 = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
+        apps_btn = self.make_button(Gtk.Image.new_from_icon_name("view-app-grid-symbolic"),
+                                    "Show Apps")
+        apps_btn.add_css_class("apps-button")
+        apps_btn.connect("clicked", lambda *_: self.toggle_grid())
+        apps_item = self.wrap_item(apps_btn, 0, False)
+        for w in (self.pinned_box, self.sep1, self.running_box, self.sep2, apps_item):
+            self.dock.append(w)
+
+        drop = Gtk.DropTarget.new(GObject.TYPE_NONE, Gdk.DragAction.COPY | Gdk.DragAction.MOVE)
+        drop.set_gtypes([GObject.TYPE_STRING, Gdk.FileList])
+        drop.connect("enter", self.on_drop_motion)
+        drop.connect("motion", self.on_drop_motion)
+        drop.connect("leave", lambda *_: self.clear_placeholder())
+        drop.connect("drop", self.on_drop)
+        self.dock.add_controller(drop)
+
+        win.set_child(self.dock)
+        self.window = win
+        self.refresh(force=True)
+        win.present()
+
+    def make_button(self, child, tooltip):
+        btn = Gtk.Button()
+        btn.set_child(child)
+        btn.set_tooltip_text(tooltip)
+        btn.set_focus_on_click(False)
+        return btn
+
+    def wrap_item(self, button, n_windows, focused):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.add_css_class("dock-item")
+        if focused:
+            box.add_css_class("focused")
+        box.append(button)
+        dots = Gtk.Box(spacing=3, halign=Gtk.Align.CENTER)
+        dots.add_css_class("dots")
+        for _ in range(min(n_windows, 4)):
+            d = Gtk.Box()
+            d.add_css_class("dot")
+            dots.append(d)
+        box.append(dots)
+        return box
+
+    def rebuild(self, pinned, running):
+        self.placeholder = None
+        for box in (self.pinned_box, self.running_box):
+            while (c := box.get_first_child()) is not None:
+                box.remove(c)
+        for key, app, label, wins in pinned:
+            self.pinned_box.append(self.make_item(key, app, label, wins, True))
+        for key, app, label, wins in running:
+            self.running_box.append(self.make_item(key, app, label, wins, False))
+        self.pinned_box.set_visible(bool(pinned))
+        self.sep1.set_visible(bool(pinned) and bool(running))
+        self.running_box.set_visible(bool(running))
+        self.sep2.set_visible(bool(pinned) or bool(running))
+
+    def make_item(self, key, app, label, wins, is_pinned):
+        if app is not None and app.get_icon() is not None:
+            img = Gtk.Image.new_from_gicon(app.get_icon())
+        else:
+            img = Gtk.Image.new_from_icon_name("application-x-executable")
+        img.set_pixel_size(ICON_SIZE)
+        titles = [w.get("title") for w in wins if w.get("title")]
+        tip = label + ("".join("\n• " + t for t in titles[:8]) if titles else "")
+        btn = self.make_button(img, tip)
+        focused = any(w.get("is_focused") for w in wins)
+        item = self.wrap_item(btn, len(wins), focused)
+        item.dock_key = key
+
+        btn.connect("clicked", lambda *_: self.activate_item(key, app, wins))
+        click = Gtk.GestureClick(button=0)
+        click.connect("pressed", self.on_item_press, key, app, wins, is_pinned, btn)
+        btn.add_controller(click)
+
+        if app is not None:
+            src = Gtk.DragSource(actions=Gdk.DragAction.COPY | Gdk.DragAction.MOVE)
+            src.connect("prepare", lambda *_: Gdk.ContentProvider.new_for_value(DRAG_PREFIX + key))
+            src.connect("drag-begin", self.on_drag_begin, item, app, key)
+            src.connect("drag-end", self.on_drag_end, item)
+            src.connect("drag-cancel", self.on_drag_cancel, key, is_pinned)
+            btn.add_controller(src)
+        return item
+
+    def activate_item(self, key, app, wins):
+        if not wins:
+            if app is not None:
+                launch(app)
+            return
+        ids = [w["id"] for w in wins]
+        focused = next((w["id"] for w in wins if w.get("is_focused")), None)
+        if focused is not None:
+            target = ids[(ids.index(focused) + 1) % len(ids)]  # cycle the app's windows
+        else:
+            target = self.last_focused.get(key)
+            if target not in ids:
+                target = ids[0]
+        driftwm("focus", "--id", str(target))
+
+    def on_item_press(self, gesture, n, x, y, key, app, wins, is_pinned, btn):
+        button = gesture.get_current_button()
+        if button == 2 and app is not None:
+            launch(app, new_window=bool(wins))
+        elif button == 3:
+            self.show_menu(btn, key, app, wins, is_pinned)
+
+    def show_menu(self, anchor, key, app, wins, is_pinned):
+        pop = Gtk.Popover()
+        pop.add_css_class("dock-menu")
+        pop.set_has_arrow(True)
+        pop.set_position(Gtk.PositionType.TOP)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+
+        def entry(text, cb):
+            b = Gtk.Button(label=text, has_frame=False)
+            b.get_child().set_xalign(0)
+            b.connect("clicked", lambda *_: (pop.popdown(), cb()))
+            box.append(b)
+
+        for w in wins[:10]:
+            title = w.get("title") or w.get("app_id") or f"window {w['id']}"
+            entry(title if len(title) < 48 else title[:45] + "…",
+                  lambda i=w["id"]: driftwm("focus", "--id", str(i)))
+        if wins:
+            box.append(Gtk.Separator())
+        if app is not None:
+            entry("New Window" if wins else "Open", lambda: launch(app, new_window=bool(wins)))
+            for action in app.list_actions():
+                if action in ("new-window", "new_window", "NewWindow"):
+                    continue
+                entry(app.get_action_name(action),
+                      lambda a=action: (cmd := _action_exec(app, a)) and driftwm("action", "exec " + cmd))
+            if is_pinned:
+                entry("Unpin from Dock", lambda: self.unpin(key))
+            else:
+                entry("Pin to Dock", lambda: self.pin(key))
+        if wins:
+            entry("Quit" if len(wins) == 1 else f"Quit {len(wins)} Windows",
+                  lambda: [driftwm("close", "--id", str(w["id"])) for w in wins])
+        pop.set_child(box)
+        pop.set_parent(anchor)
+        pop.connect("closed", lambda p: GLib.idle_add(p.unparent))
+        pop.popup()
+
+    # ---------- drag and drop ----------
+    def on_drag_begin(self, src, drag, item, app, key):
+        self.dragging = True
+        self.drag_source_key = key
+        item.add_css_class("dragging")
+        gicon = app.get_icon()
+        if gicon is not None:
+            theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+            paint = theme.lookup_by_gicon(gicon, ICON_SIZE, item.get_scale_factor(),
+                                          Gtk.TextDirection.NONE, 0)
+            src.set_icon(paint, ICON_SIZE // 2, ICON_SIZE // 2)
+
+    def on_drag_end(self, src, drag, delete, item):
+        item.remove_css_class("dragging")
+        self.dragging = False
+        self.drag_source_key = None
+        self.clear_placeholder()
+        if self.rebuild_pending:
+            self.rebuild_pending = False
+            GLib.idle_add(lambda: self.refresh(force=True) and False)
+
+    def on_drag_cancel(self, src, drag, reason, key, is_pinned):
+        # Dropped somewhere that isn't the dock: dragging a pin off unpins it.
+        if is_pinned and reason == Gdk.DragCancelReason.NO_TARGET:
+            self.dragging = False
+            GLib.idle_add(lambda: self.unpin(key) and False)
+            return True
+        return False
+
+    def pinned_children(self):
+        out, c = [], self.pinned_box.get_first_child()
+        while c is not None:
+            if c is not self.placeholder:
+                out.append(c)
+            c = c.get_next_sibling()
+        return out
+
+    def insert_index(self, x):
+        """Index among pinned items for a drop at dock-relative x."""
+        kids = self.pinned_children()
+        ph_w = self.placeholder.get_width() if self.placeholder else 0
+        ph_x = None
+        if self.placeholder is not None:
+            ok, b = self.placeholder.compute_bounds(self.dock)
+            ph_x = b.get_x() if ok else None
+        idx = 0
+        for k in kids:
+            ok, b = k.compute_bounds(self.dock)
+            if not ok:
+                continue
+            cx = b.get_x() + b.get_width() / 2
+            if ph_x is not None and b.get_x() > ph_x:
+                cx -= ph_w
+            if cx < x:
+                idx += 1
+        return idx
+
+    def on_drop_motion(self, target, x, y):
+        idx = self.insert_index(x)
+        if self.placeholder is None:
+            self.placeholder = Gtk.Box()
+            self.placeholder.add_css_class("dock-placeholder")
+            self.pinned_box.set_visible(True)
+        kids = self.pinned_children()
+        after = kids[idx - 1] if idx > 0 else None
+        if self.placeholder.get_parent() is None:
+            self.pinned_box.insert_child_after(self.placeholder, after)
+        elif self.placeholder.get_prev_sibling() is not after:
+            self.pinned_box.reorder_child_after(self.placeholder, after)
+        self.sep1.set_visible(self.running_box.get_visible())
+        return Gdk.DragAction.COPY
+
+    def clear_placeholder(self):
+        if self.placeholder is not None and self.placeholder.get_parent() is not None:
+            self.pinned_box.remove(self.placeholder)
+        self.placeholder = None
+        self.pinned_box.set_visible(self.pinned_box.get_first_child() is not None)
+
+    def on_drop(self, target, value, x, y):
+        idx = self.insert_index(x)
+        keys = []
+        if isinstance(value, str) and value.startswith(DRAG_PREFIX):
+            keys.append(value[len(DRAG_PREFIX):])
+        else:
+            if isinstance(value, Gdk.FileList):
+                paths = [f.get_path() for f in value.get_files()]
+            elif isinstance(value, str):
+                paths = [Gio.File.new_for_uri(u.strip()).get_path()
+                         for u in value.splitlines() if u.strip().startswith("file://")]
+            else:
+                paths = []
+            for p in paths:
+                if not p or not p.endswith(".desktop"):
+                    continue
+                name = os.path.basename(p)
+                keys.append(name if self.apps.get(name) else p)
+        self.clear_placeholder()
+        self.dragging = False
+        if not keys:
+            return False
+        for i, key in enumerate(keys):
+            if self.apps.get(key) is not None:
+                self.pin(key, idx + i)
+        return True
+
+    # ---------- app grid ----------
+    def toggle_grid(self):
+        if self.grid is None:
+            self.grid = AppGrid(self)
+        self.grid.toggle()
+
+
+class AppGrid:
+    """Full-screen app grid (GNOME's "Show Apps"): type to search, drag to pin."""
+
+    def __init__(self, dock):
+        self.dock = dock
+        self.dirty = True
+        win = Gtk.Window(application=dock, title="Pancake apps")
+        win.add_css_class("pancake-apps")
+        LayerShell.init_for_window(win)
+        LayerShell.set_namespace(win, "pancake-apps")
+        LayerShell.set_layer(win, LayerShell.Layer.OVERLAY)
+        for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM,
+                     LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+            LayerShell.set_anchor(win, edge, True)
+        # Zone 0: stay clear of the bar and the dock, so the dock is a drop target.
+        LayerShell.set_exclusive_zone(win, 0)
+        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        root.add_css_class("apps")
+        self.search = Gtk.SearchEntry(placeholder_text="Type to search", halign=Gtk.Align.CENTER)
+        self.search.set_key_capture_widget(win)
+        self.search.connect("search-changed", lambda *_: self.filter_changed())
+        self.search.connect("activate", lambda *_: self.launch_first())
+        self.search.connect("stop-search", lambda *_: self.hide())
+        root.append(self.search)
+
+        self.flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True,
+                                valign=Gtk.Align.START, max_children_per_line=10,
+                                min_children_per_line=3, row_spacing=8, column_spacing=8)
+        self.flow.set_filter_func(self.filter)
+        self.empty = Gtk.Label(label="No apps match", visible=False)
+        self.empty.add_css_class("empty")
+        scroll = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        inner.append(self.flow)
+        inner.append(self.empty)
+        scroll.set_child(inner)
+        root.append(scroll)
+
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_key)
+        win.add_controller(keys)
+        # A click on empty space closes the grid (tiles claim their own clicks).
+        bg = Gtk.GestureClick()
+        bg.connect("released", self.on_bg_click, root)
+        root.add_controller(bg)
+
+        win.set_child(root)
+        self.win = win
+
+    def populate(self):
+        while (c := self.flow.get_first_child()) is not None:
+            self.flow.remove(c)
+        for app in self.dock.apps.visible:
+            self.flow.append(self.tile(app))
+        self.dirty = False
+
+    def tile(self, app):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        img = Gtk.Image.new_from_gicon(app.get_icon()) if app.get_icon() else \
+            Gtk.Image.new_from_icon_name("application-x-executable")
+        img.set_pixel_size(GRID_ICON_SIZE)
+        label = Gtk.Label(label=app.get_name(), ellipsize=Pango.EllipsizeMode.END,
+                          max_width_chars=14, lines=2, wrap=True,
+                          justify=Gtk.Justification.CENTER)
+        box.append(img)
+        box.append(label)
+        btn = Gtk.Button(child=box, tooltip_text=app.get_description() or app.get_name())
+        btn.add_css_class("app-tile")
+        btn.connect("clicked", lambda *_: (launch(app), self.hide()))
+        key = app_key(app)
+
+        click = Gtk.GestureClick(button=3)
+        click.connect("pressed", lambda *_: self.tile_menu(btn, app, key))
+        btn.add_controller(click)
+
+        src = Gtk.DragSource(actions=Gdk.DragAction.COPY)
+        src.connect("prepare", lambda *_: Gdk.ContentProvider.new_for_value(DRAG_PREFIX + key))
+        src.connect("drag-begin", self.on_drag_begin, app)
+        src.connect("drag-end", lambda *_: self.dock.on_drag_end(None, None, False, btn))
+        btn.add_controller(src)
+
+        child = Gtk.FlowBoxChild(child=btn)
+        child.app = app
+        child.search_text = " ".join(filter(None, [
+            app.get_name(), app.get_generic_name(), app.get_id(), app.get_executable(),
+            " ".join(app.get_keywords() or [])])).lower()
+        return child
+
+    def tile_menu(self, btn, app, key):
+        pop = Gtk.Popover()
+        pop.add_css_class("dock-menu")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        pinned = key in self.dock.pinned
+        b = Gtk.Button(label="Unpin from Dock" if pinned else "Pin to Dock", has_frame=False)
+        b.connect("clicked", lambda *_: (pop.popdown(),
+                                         self.dock.unpin(key) if pinned else self.dock.pin(key)))
+        box.append(b)
+        pop.set_child(box)
+        pop.set_parent(btn)
+        pop.connect("closed", lambda p: GLib.idle_add(p.unparent))
+        pop.popup()
+
+    def on_drag_begin(self, src, drag, app):
+        self.dock.dragging = True
+        gicon = app.get_icon()
+        if gicon is not None:
+            theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+            paint = theme.lookup_by_gicon(gicon, GRID_ICON_SIZE, self.win.get_scale_factor(),
+                                          Gtk.TextDirection.NONE, 0)
+            src.set_icon(paint, GRID_ICON_SIZE // 2, GRID_ICON_SIZE // 2)
+
+    def filter(self, child):
+        q = self.search.get_text().strip().lower()
+        return not q or all(t in child.search_text for t in q.split())
+
+    def filter_changed(self):
+        self.flow.invalidate_filter()
+        self.empty.set_visible(self.first_visible() is None)
+
+    def first_visible(self):
+        q = self.search.get_text().strip().lower()
+        c = self.flow.get_first_child()
+        while c is not None:
+            if self.filter(c):
+                return c
+            c = c.get_next_sibling()
+        return None
+
+    def launch_first(self):
+        c = self.first_visible()
+        if c is not None:
+            launch(c.app)
+            self.hide()
+
+    def on_key(self, ctl, keyval, keycode, state):
+        if keyval == Gdk.KEY_Escape:
+            self.hide()
+            return True
+        return False
+
+    def on_bg_click(self, gesture, n, x, y, root):
+        w = root.pick(x, y, Gtk.PickFlags.DEFAULT)
+        while w is not None and w is not root:
+            if isinstance(w, (Gtk.Button, Gtk.SearchEntry, Gtk.Scrollbar)):
+                return
+            w = w.get_parent()
+        self.hide()
+
+    def toggle(self):
+        if self.win.get_visible():
+            self.hide()
+        else:
+            self.show()
+
+    def show(self):
+        if self.dirty:
+            self.populate()
+        self.search.set_text("")
+        self.filter_changed()
+        self.win.present()
+        self.search.grab_focus()
+
+    def hide(self):
+        self.win.set_visible(False)
+
+
+if __name__ == "__main__":
+    sys.exit(Dock().run(sys.argv))
