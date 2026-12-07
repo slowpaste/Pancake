@@ -14,7 +14,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 P=$HERE/..
 DW=$P/../driftwm
 if [ "${1-}" = --remove ]; then
-	sudo rm -f /usr/local/bin/driftwm /usr/local/bin/driftwm-session /usr/local/bin/pancake-status /usr/local/bin/pancake-dock \
+	sudo rm -f /usr/local/bin/driftwm /usr/local/bin/driftwm-session /usr/local/bin/pancake-status /usr/local/bin/pancake-bar /usr/local/bin/pancake-dock \
+		/usr/local/bin/pancake-lock /usr/local/bin/pancake-idle /usr/local/bin/pancake-screenshot \
 		/usr/local/bin/pancake-autostart /usr/share/wayland-sessions/pancake.desktop \
 		/etc/systemd/user/driftwm.service /etc/systemd/user/driftwm-shutdown.target
 	sudo rm -rf /usr/local/share/pancake /usr/local/lib/pancake
@@ -22,19 +23,26 @@ if [ "${1-}" = --remove ]; then
 fi
 # Always rebuild: cargo is incremental, and a stale binary would miss changes.
 "$HERE/cargo-fedora.sh" "$DW" build --release --locked
-rpm -q libseat waybar gtk4-layer-shell python3-gobject >/dev/null 2>&1 ||
-	sudo dnf install -y libseat waybar dunst fontawesome-fonts-all gtk4-layer-shell python3-gobject
+# The session's helpers: notifications, lock + idle, night light, screenshots,
+# app passwords, and what the bar drives (polkit agent library, pycairo).
+PKGS="libseat dunst gtk4-layer-shell python3-gobject python3-cairo polkit-libs libnotify
+	swaylock swayidle wlopm wlsunset grim slurp wl-clipboard gnome-keyring"
+# shellcheck disable=SC2086
+rpm -q $PKGS >/dev/null 2>&1 || sudo dnf install -y $PKGS
 sudo install -Dm755 "$DW/target/release/driftwm" /usr/local/bin/driftwm
 sudo install -Dm755 "$DW/resources/driftwm-session" /usr/local/bin/driftwm-session
-sudo install -Dm755 "$P/bar/pancake-status" /usr/local/bin/pancake-status
+sudo install -Dm755 "$P/bar/pancake-bar" /usr/local/bin/pancake-bar
+for t in pancake-lock pancake-idle pancake-screenshot; do
+	sudo install -Dm755 "$P/session/$t" "/usr/local/bin/$t"
+done
+sudo install -Dm644 "$P/session/swaylock.conf" /usr/local/share/pancake/swaylock.conf
+sudo install -Dm644 "$P/session/dunstrc" /usr/local/share/pancake/dunstrc
 sudo install -Dm755 "$P/dock/pancake-dock" /usr/local/bin/pancake-dock
 sudo install -Dm755 "$P/vm/pancake/pancake-autostart" /usr/local/bin/pancake-autostart
 sudo install -Dm644 "$DW/resources/driftwm.service" /etc/systemd/user/driftwm.service
 sudo install -Dm644 "$DW/resources/driftwm-shutdown.target" /etc/systemd/user/driftwm-shutdown.target
-"$P/bar/build-frames.sh" fedora >/dev/null
-sudo install -Dm755 "$P/bar/build/pancake-frames.so" /usr/local/lib/pancake/pancake-frames.so
-sudo install -Dm644 "$P/bar/config.jsonc" /usr/local/share/pancake/bar/config.jsonc
-sudo install -Dm644 "$P/bar/style.css" /usr/local/share/pancake/bar/style.css
+# The waybar bar it replaced (config, status script, frames module).
+sudo rm -rf /usr/local/share/pancake/bar /usr/local/lib/pancake /usr/local/bin/pancake-status
 sudo install -Dm644 "$P/config/wallpapers/pastel.glsl" /usr/local/share/pancake/wallpapers/pastel.glsl
 printf '[Desktop Entry]\nName=Pancake\nComment=driftwm with the Pancake viewfinder\nExec=/usr/local/bin/driftwm-session\nType=Application\nDesktopNames=driftwm\n' |
 	sudo install -Dm644 /dev/stdin /usr/share/wayland-sessions/pancake.desktop

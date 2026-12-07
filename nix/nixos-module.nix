@@ -27,10 +27,16 @@ in
 
   config = lib.mkIf cfg.enable {
     programs.driftwm.enable = true;
-    environment.systemPackages = [ cfg.package pkgs.waybar pkgs.dunst ] ++ cfg.extraPackages;
+    environment.systemPackages = [ cfg.package pkgs.dunst ] ++ cfg.extraPackages;
     services.displayManager.sessionPackages = [ cfg.package ];
-    # The bar's icons.
-    fonts.packages = [ pkgs.font-awesome ];
+    # The bar's quick settings: battery, power modes; USB sticks mount on plug-in.
+    services.upower.enable = lib.mkDefault true;
+    services.power-profiles-daemon.enable = lib.mkDefault true;
+    services.udisks2.enable = lib.mkDefault true;
+    services.gvfs.enable = lib.mkDefault true;
+    # The lock screen (pancake-lock runs swaylock) and app passwords.
+    security.pam.services.swaylock = { };
+    services.gnome.gnome-keyring.enable = lib.mkDefault true;
 
     # Portals inside the session. driftwm's module only sets these with
     # mkDefault, so a config that lists its own portals (GNOME's, say)

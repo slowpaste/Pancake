@@ -1,9 +1,17 @@
 #!/bin/sh
-# Pancake session helpers, started by driftwm's autostart on the Reform image.
-B=/usr/local/share/pancake/bar
-waybar -c "$B/config.jsonc" -s "$B/style.css" &
+# Pancake session helpers, started by driftwm's autostart (native session and
+# the Reform image). The bar is also the polkit agent; Wi-Fi, Bluetooth and
+# sound are in its quick settings, so no tray applets are started for them.
+share=${PANCAKE_SHARE:-/usr/local/share/pancake}
+pancake-bar &
 pancake-dock &
-dunst &
-lxpolkit &
-nm-applet --indicator &
-blueman-applet &
+if [ -e "${XDG_CONFIG_HOME:-$HOME/.config}/dunst/dunstrc" ] || [ ! -e "$share/dunstrc" ]; then
+	dunst &
+else
+	dunst -conf "$share/dunstrc" &
+fi
+# lock after 5 idle minutes, screens off after 10, lock before suspend
+pancake-idle &
+# passwords for apps (browsers, chat clients) via the Secret Service
+command -v gnome-keyring-daemon >/dev/null &&
+	gnome-keyring-daemon --start --components=secrets >/dev/null 2>&1 &

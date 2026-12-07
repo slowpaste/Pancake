@@ -94,11 +94,33 @@ viewfinder_pan = 1.75
 "mod+shift+equal" = "frame-save"
 "mod+shift+minus" = "frame-forget"
 
-# The dock's app grid (GNOME's Show Apps)
-"mod+a" = "spawn pancake-dock --apps"
+# The launcher: type part of an app's name, Enter opens it (the dock's
+# Show Apps button has the full grid). Through the running dock's action, so
+# no Python starts per press; falls back to starting the dock.
+"mod+a" = "spawn gapplication action org.pancake.Dock launcher || pancake-dock --launcher"
 
-# Display scale: steps through 100–200%, remembered per monitor (also on the
-# bar: click goes round them, right-click down, middle-click back to the
+# Media keys go through the bar, which shows the level on screen (falling back
+# to plain wpctl if the bar isn't running).
+"XF86AudioRaiseVolume" = "spawn gapplication action org.pancake.Bar volume \"'+5'\" || wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+"
+"XF86AudioLowerVolume" = "spawn gapplication action org.pancake.Bar volume \"'-5'\" || wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"
+"XF86AudioMute" = "spawn gapplication action org.pancake.Bar volume \"'mute'\" || wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"
+"XF86AudioMicMute" = "spawn gapplication action org.pancake.Bar mic \"'mute'\" || wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"
+"XF86MonBrightnessUp" = "spawn gapplication action org.pancake.Bar brightness \"'+5'\""
+"XF86MonBrightnessDown" = "spawn gapplication action org.pancake.Bar brightness \"'-5'\""
+
+# Screenshots: saved in Pictures/Screenshots and copied.
+"Print" = "spawn pancake-screenshot"
+"shift+Print" = "spawn pancake-screenshot region"
+"alt+Print" = "spawn pancake-screenshot window"
+
+# Lock the screen (it also locks after 5 idle minutes and before suspend).
+"mod+escape" = "spawn pancake-lock"
+# The power button opens the bar's power menu (the bar holds logind's
+# power-key inhibitor while it runs; without the bar, logind powers off).
+"XF86PowerOff" = "spawn gapplication action org.pancake.Bar open \"'power'\""
+
+# Display scale: steps through 100–200%, remembered per monitor (also in the
+# bar's quick settings: − / + step, clicking the value goes back to the
 # [[outputs]] scale).
 "mod+ctrl+equal" = "output-scale up"
 "mod+ctrl+minus" = "output-scale down"

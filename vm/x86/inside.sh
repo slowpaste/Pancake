@@ -39,7 +39,9 @@ network-manager-applet wireplumber pipewire-pulse pulseaudio-utils rtkit thunar 
 mesa-utils libgl1-mesa-dri qt5ct python3-gi gir1.2-gtklayershell-0.1 xdg-desktop-portal-wlr \
 dconf-cli gsettings-desktop-schemas libglib2.0-bin blueman python3-usb1 gir1.2-ayatanaappindicator3-0.1 \
 gir1.2-gdesktopenums-3.0 gir1.2-gdkpixbuf-2.0 gir1.2-glib-2.0 gir1.2-gtk-3.0 gir1.2-notify-0.7 \
-gir1.2-gtk-4.0 libgtk4-layer-shell0 gir1.2-gtk4layershell-1.0"
+gir1.2-gtk-4.0 libgtk4-layer-shell0 gir1.2-gtk4layershell-1.0 \
+gir1.2-polkit-1.0 python3-gi-cairo python3-cairo wlopm wlsunset wl-clipboard gnome-keyring libnotify-bin \
+gvfs udisks2 upower power-profiles-daemon bluez"
 
 mmdebstrap --mode=root --variant=minbase --format=directory --verbose \
   --architectures=amd64,arm64 \

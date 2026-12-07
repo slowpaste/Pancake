@@ -1,24 +1,34 @@
-# Pancake's session pieces on top of the driftwm fork: the bar (waybar config,
-# status script, the frames CFFI module), the dock, the wallpaper shader, the
-# config, and a "Pancake" login session. `driftwm` is the fork's package.
+# Pancake's session pieces on top of the driftwm fork: the bar and the dock
+# (GTK4 layer-shell apps), the wallpaper shader, the config, and a "Pancake"
+# login session. `driftwm` is the fork's package.
 { lib
 , stdenv
 , runCommand
 , makeWrapper
-, pkg-config
 , wrapGAppsHook4
 , gobject-introspection
 , python3
-, gtk3
 , gtk4
 , gtk4-layer-shell
 , glib
-, gawk
-, procps
-, coreutils
-, waybar
 , dunst
-, polkit_gnome
+, wireplumber
+, pulseaudio
+, networkmanager
+, util-linux
+, polkit
+, procps
+, swaylock
+, swayidle
+, wlopm
+, wlsunset
+, grim
+, slurp
+, wl-clipboard
+, libnotify
+, xdg-user-dirs
+, xdg-utils
+, gnome-keyring
 , driftwm
 }:
 
@@ -28,41 +38,33 @@ let
     filter = path: type:
       let rel = lib.removePrefix (toString ../. + "/") (toString path);
       in lib.any (p: rel == p || lib.hasPrefix (p + "/") rel)
-        [ "bar" "dock" "config" ];
+        [ "bar" "dock" "config" "session" ];
   };
 
-  # The waybar module drawing saved-frame numbers and the minimap.
-  frames = stdenv.mkDerivation {
-    pname = "pancake-frames";
-    version = "0.1";
-    inherit src;
-    nativeBuildInputs = [ pkg-config ];
-    buildInputs = [ gtk3 ];
-    buildPhase = ''
-      $CC -shared -fPIC -O2 -Wall -o pancake-frames.so bar/pancake-frames.c \
-        $(pkg-config --cflags --libs gtk+-3.0)
-    '';
-    installPhase = "install -Dm755 pancake-frames.so $out/lib/pancake/pancake-frames.so";
-  };
-
-  dock = stdenv.mkDerivation {
-    pname = "pancake-dock";
+  # The bar and the dock: Python GTK4 layer-shell apps.
+  gtkApp = name: file: tools: stdenv.mkDerivation {
+    pname = name;
     version = "0.1";
     inherit src;
     nativeBuildInputs = [ wrapGAppsHook4 gobject-introspection ];
-    buildInputs = [ (python3.withPackages (ps: [ ps.pygobject3 ])) gtk4 gtk4-layer-shell glib ];
+    # polkit: the bar's PolkitAgent typelib (it is the session's polkit agent)
+    buildInputs = [ (python3.withPackages (ps: [ ps.pygobject3 ps.pycairo ])) gtk4 gtk4-layer-shell glib polkit ];
     dontBuild = true;
     installPhase = ''
-      install -Dm755 dock/pancake-dock $out/bin/pancake-dock
+      install -Dm755 ${file} $out/bin/${name}
       # It preloads the layer-shell library by name; give it the store path.
-      substituteInPlace $out/bin/pancake-dock \
+      substituteInPlace $out/bin/${name} \
         --replace-fail '"libgtk4-layer-shell.so.0"' '"${gtk4-layer-shell}/lib/libgtk4-layer-shell.so.0"'
-      patchShebangs $out/bin/pancake-dock
+      patchShebangs $out/bin/${name}
     '';
     preFixup = ''
-      gappsWrapperArgs+=(--prefix PATH : ${lib.makeBinPath [ driftwm ]})
+      gappsWrapperArgs+=(--prefix PATH : ${lib.makeBinPath tools})
     '';
   };
+  dock = gtkApp "pancake-dock" "dock/pancake-dock" [ driftwm ];
+  # The bar drives the session's own services through their CLIs.
+  bar = gtkApp "pancake-bar" "bar/pancake-bar"
+    [ driftwm wireplumber pulseaudio networkmanager util-linux procps wlsunset ];
 in
 stdenv.mkDerivation {
   pname = "pancake";
@@ -73,32 +75,37 @@ stdenv.mkDerivation {
 
   installPhase = ''
     share=$out/share/pancake
-    install -Dm644 bar/config.jsonc $share/bar/config.jsonc
-    install -Dm644 bar/style.css $share/bar/style.css
     install -Dm644 config/wallpapers/pastel.glsl $share/wallpapers/pastel.glsl
     install -Dm644 config/driftwm.toml $share/driftwm.toml
-    substituteInPlace $share/bar/config.jsonc \
-      --replace-fail /usr/local/lib/pancake/pancake-frames.so ${frames}/lib/pancake/pancake-frames.so
     substituteInPlace $share/driftwm.toml \
       --replace-fail /usr/local/share/pancake/wallpapers/pastel.glsl $share/wallpapers/pastel.glsl
 
-    install -Dm755 bar/pancake-status $out/bin/pancake-status
-    wrapProgram $out/bin/pancake-status \
-      --prefix PATH : ${lib.makeBinPath [ driftwm gawk procps coreutils ]}
-
+    mkdir -p $out/bin
+    ln -s ${bar}/bin/pancake-bar $out/bin/pancake-bar
+    install -Dm644 session/swaylock.conf $share/swaylock.conf
+    install -Dm644 session/dunstrc $share/dunstrc
+    for t in pancake-lock pancake-idle pancake-screenshot; do
+      install -Dm755 session/$t $out/bin/$t
+      # swaylock comes from the system (it needs security.pam.services.swaylock)
+      wrapProgram $out/bin/$t --set-default PANCAKE_SHARE $share \
+        --prefix PATH : $out/bin:${lib.makeBinPath [ swayidle wlopm grim slurp wl-clipboard libnotify xdg-user-dirs xdg-utils procps driftwm ]} \
+        --suffix PATH : ${lib.makeBinPath [ swaylock ]}
+    done
     ln -s ${dock}/bin/pancake-dock $out/bin/pancake-dock
 
     # The session helpers (vm/pancake/pancake-autostart, with NixOS paths).
-    # Applets that aren't installed are skipped.
+    # Wi-Fi, Bluetooth and sound live in the bar's quick settings, so no
+    # tray applets are started for them.
+    # The bar is also the polkit agent.
     cat > $out/bin/pancake-autostart <<EOF
     #!/bin/sh
-    export PATH=$out/bin:${lib.makeBinPath [ driftwm waybar dunst ]}:\$PATH
-    waybar -c $share/bar/config.jsonc -s $share/bar/style.css &
+    export PATH=$out/bin:${lib.makeBinPath [ driftwm dunst gnome-keyring ]}:\$PATH
+    pancake-bar &
     pancake-dock &
-    dunst &
-    ${polkit_gnome}/libexec/polkit-gnome-authentication-agent-1 &
-    command -v nm-applet >/dev/null && nm-applet --indicator &
-    command -v blueman-applet >/dev/null && blueman-applet &
+    if [ -e "\''${XDG_CONFIG_HOME:-\$HOME/.config}/dunst/dunstrc" ]; then dunst &
+    else dunst -conf $share/dunstrc & fi
+    pancake-idle &
+    gnome-keyring-daemon --start --components=secrets >/dev/null 2>&1 &
     EOF
     chmod 755 $out/bin/pancake-autostart
 
@@ -126,7 +133,7 @@ stdenv.mkDerivation {
 
   passthru = {
     providedSessions = [ "pancake" ];
-    inherit frames dock;
+    inherit bar dock;
   };
 
   meta = {

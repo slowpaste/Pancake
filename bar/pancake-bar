@@ -1,0 +1,3394 @@
+#!/usr/bin/env python3
+"""Pancake bar: the top bar, GNOME-style, built like the dock.
+
+GTK4 + gtk4-layer-shell, one instance (org.pancake.Bar). Replaces waybar.
+
+  left    the mode (map / viewfinder / tiled: click = all the way in/out,
+          scroll = step) and the saved-frame numbers with "+", whose shared
+          minimap opens on hover (click a window there to go to it, a frame's
+          empty part to go to that frame)
+  centre  the clock; click for the calendar, notifications and Do Not Disturb
+  right   tray icons (StatusNotifierItem), then the system status: click for
+          quick settings (volume, brightness, Wi-Fi, Bluetooth, power mode,
+          Do Not Disturb, display scale, viewfinder zoom, power menu)
+
+The compositor is reached over its IPC socket directly (no process per poll).
+Everything else is the session's own services: PipeWire (wpctl/pactl),
+NetworkManager (nmcli), BlueZ, UPower, power-profiles-daemon, logind, dunst.
+"""
+import ctypes
+import json
+import os
+import pwd
+import shutil
+import socket
+import sys
+import time
+import tomllib
+
+# gtk4-layer-shell must be loaded before libwayland-client (i.e. before Gtk).
+for _lib in ("libgtk4-layer-shell.so.0", "libgtk4-layer-shell.so"):
+    try:
+        ctypes.CDLL(_lib)
+        break
+    except OSError:
+        pass
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+try:  # GLib >= 2.86 moved DesktopAppInfo to GioUnix
+    gi.require_version("GioUnix", "2.0")
+    from gi.repository import GioUnix  # noqa: E402
+    DesktopAppInfo = GioUnix.DesktopAppInfo
+except (ValueError, ImportError):
+    DesktopAppInfo = Gio.DesktopAppInfo
+from gi.repository import Gtk4LayerShell as LayerShell  # noqa: E402
+import cairo  # noqa: E402
+
+try:  # the polkit agent (password prompts for admin actions)
+    gi.require_version("Polkit", "1.0")
+    gi.require_version("PolkitAgent", "1.0")
+    from gi.repository import Polkit, PolkitAgent  # noqa: E402
+except (ValueError, ImportError):
+    Polkit = PolkitAgent = None
+
+APP_ID = "org.pancake.Bar"
+NEW_FRAME = "+"
+ACCENT = (0.40, 0.64, 1.0)  # driftwm's overlay::ACCENT, so bar and overlays match
+MAP_W, MAP_H = 360, 200
+MAP_H_MIN, MAP_H_MAX = 120, 260
+HIDE_MS = 350
+POPOVER_GAP = 6  # px between the bar's lower edge and a popover
+
+CSS = """
+window.pancake-bar { background: transparent; }
+.bar {
+  background: alpha(#101012, 0.92);
+  color: #e8e8ea;
+  min-height: 32px;
+  padding: 0 6px;
+  font-weight: 600;
+}
+.bar button, .qs button, .cal button, .trayitem {
+  background: transparent; border: none; box-shadow: none;
+  min-height: 0; min-width: 0; color: inherit;
+}
+.bar .pill { border-radius: 99px; padding: 2px 10px; margin: 3px 1px; }
+.bar .pill:hover, .bar .frames button:hover, .bar .trayitem:hover { background: alpha(white, 0.10); }
+.bar .pill.edgehover, .bar .frames button.edgehover:not(.active), .bar .trayitem.edgehover { background: alpha(white, 0.10); }
+.bar .frames button.active.edgehover { background: alpha(@accent, 0.40); }
+.bar .pill.open, .bar .trayitem.open { background: alpha(white, 0.16); }
+.bar .mode label { margin-left: 6px; }
+.bar .mode.tiled { color: @accent; }
+.bar .frames button {
+  border-radius: 99px; padding: 0; margin: 4px 0; min-width: 24px; min-height: 24px;
+  font-feature-settings: "tnum"; transition: background 150ms ease-out, color 150ms ease-out;
+}
+.bar .frames button.active { background: alpha(@accent, 0.30); color: white; }
+.bar .frames button.hover { background: alpha(white, 0.12); color: white; }
+.bar .frames button.active.hover { background: alpha(@accent, 0.40); }
+.bar .frames button.new { color: alpha(white, 0.65); }
+.bar .frames button.new.saved { color: alpha(white, 0.30); }
+.bar .frames button.fresh { background: @accent; color: #0d1420; }
+.bar .status image { margin: 0 3px; }
+.bar .status image.privacy { color: #ffb347; }
+.bar .status label { margin-left: 2px; font-feature-settings: "tnum"; }
+.bar .clock label { font-feature-settings: "tnum"; }
+.bar .dot { min-width: 6px; min-height: 6px; border-radius: 3px; background: @accent; margin-left: 6px; }
+.trayitem { padding: 2px 5px; border-radius: 99px; margin: 3px 0; }
+
+popover.pancake > contents {
+  background: #1d1d20; color: #e8e8ea; border-radius: 18px;
+  border: 1px solid alpha(white, 0.08); padding: 12px;
+  box-shadow: 0 6px 24px alpha(black, 0.45);
+}
+popover.minimap > contents { padding: 8px; border-radius: 16px; margin: 0 6px; }
+.minimap .map { background: alpha(white, 0.03); border-radius: 10px; border: 1px solid alpha(white, 0.06); }
+popover.traymenu > contents { padding: 6px; border-radius: 12px; }
+.traymenu button { padding: 6px 12px; border-radius: 8px; }
+.traymenu button:hover { background: alpha(white, 0.08); }
+.traymenu button:disabled { color: alpha(white, 0.35); }
+.traymenu separator { margin: 4px 6px; background: alpha(white, 0.10); }
+
+.qs { min-width: 360px; }
+.qs .top button, .qs .roundbtn {
+  min-width: 34px; min-height: 34px; border-radius: 99px; padding: 0;
+  background: alpha(white, 0.08);
+}
+.qs .top button:hover, .qs .roundbtn:hover { background: alpha(white, 0.16); }
+.qs .battery { font-feature-settings: "tnum"; margin-left: 4px; }
+.qs .slider { margin: 2px 0; }
+.qs .slider button { min-width: 34px; min-height: 34px; border-radius: 99px; padding: 0; }
+.qs .slider button:hover { background: alpha(white, 0.10); }
+.qs scale trough { min-height: 6px; border-radius: 3px; background: alpha(white, 0.14); }
+.qs scale trough, .qs scale highlight { border: none; margin: 0; }
+.qs scale highlight { border-radius: 3px; background: white; }
+.qs scale slider { min-width: 18px; min-height: 18px; border-radius: 9px; background: white; margin: -7px; box-shadow: none; border: none; }
+.qs .tile { border-radius: 99px; background: alpha(white, 0.08); min-height: 48px; }
+.qs .tile > button { border-radius: 99px; padding: 4px 12px; }
+.qs .tile > button.more { padding: 4px 12px 4px 8px; }
+.qs .tile > button:hover { background: alpha(white, 0.08); }
+.qs .tile.on { background: @accent; color: #0d1420; }
+.qs .tile.on > button:hover { background: alpha(black, 0.10); }
+.qs .tile.on .sub { color: alpha(#0d1420, 0.75); }
+.qs .tile .sub { font-size: 0.85em; font-weight: 400; color: alpha(white, 0.6); }
+.qs .tile .title { font-weight: 700; }
+.qs .section { font-size: 0.85em; color: alpha(white, 0.55); margin: 8px 4px 2px 4px; }
+.qs .stepper { padding: 2px 4px; }
+.qs .stepper .value { font-feature-settings: "tnum"; min-width: 52px; }
+.qs .stepper button { min-width: 30px; min-height: 30px; border-radius: 99px; padding: 0; background: alpha(white, 0.08); }
+.qs .stepper button:hover { background: alpha(white, 0.16); }
+.qs .page-title { font-weight: 700; font-size: 1.1em; }
+.qs .row { padding: 8px 10px; border-radius: 10px; }
+.qs .row:hover { background: alpha(white, 0.08); }
+.qs .row .sub { font-size: 0.85em; color: alpha(white, 0.55); font-weight: 400; }
+.qs .row.current { color: @accent; }
+.qs .confirm { background: #e5484d; color: white; }
+.qs .confirm:hover { background: #f05a5f; }
+.qs entry { border-radius: 10px; background: alpha(white, 0.10); color: white; min-height: 34px; }
+.qs .hint { color: alpha(white, 0.55); font-size: 0.9em; font-weight: 400; }
+
+.cal calendar { background: transparent; border: none; color: #e8e8ea; padding: 0; }
+.cal calendar > header { border: none; }
+.cal calendar > grid > label.day-number:selected { background: @accent; color: #0d1420; border-radius: 99px; }
+.cal calendar > grid > label.today { box-shadow: inset 0 -2px @accent; }
+.cal .weekday { color: alpha(white, 0.6); font-weight: 600; }
+.cal .date { font-size: 1.5em; font-weight: 700; }
+.cal .notes { min-width: 320px; }
+.cal .note { background: alpha(white, 0.06); border-radius: 12px; padding: 10px 12px; }
+.cal .note .app { font-size: 0.8em; color: alpha(white, 0.55); }
+.cal .note .summary { font-weight: 700; }
+.cal .note .body { font-weight: 400; color: alpha(white, 0.8); }
+.cal .empty { color: alpha(white, 0.45); font-weight: 400; }
+.cal .footer button { border-radius: 99px; padding: 4px 12px; background: alpha(white, 0.08); }
+.cal .footer button:hover { background: alpha(white, 0.16); }
+.cal separator { background: alpha(white, 0.08); margin: 0 12px; min-width: 1px; }
+.cal .media { background: alpha(white, 0.06); border-radius: 12px; padding: 10px 12px; }
+.cal .media .art { border-radius: 8px; background: alpha(white, 0.08); min-width: 48px; min-height: 48px; }
+.cal .media .title { font-weight: 700; }
+.cal .media .artist { font-weight: 400; color: alpha(white, 0.7); }
+.cal .media .app { font-size: 0.8em; color: alpha(white, 0.55); }
+.cal .media button { min-width: 32px; min-height: 32px; border-radius: 99px; padding: 0; }
+.cal .media button:hover { background: alpha(white, 0.10); }
+
+window.pancake-osd, window.pancake-auth { background: transparent; }
+.osd { background: alpha(#1d1d20, 0.94); color: #e8e8ea; border-radius: 99px;
+  padding: 12px 20px; border: 1px solid alpha(white, 0.08); min-width: 260px; }
+.osd levelbar trough { min-height: 6px; border-radius: 3px; background: alpha(white, 0.14); border: none; padding: 0; }
+.osd levelbar block { border: none; min-height: 6px; }
+.osd levelbar block.filled { background: white; border-radius: 3px; }
+.osd levelbar block.empty { background: transparent; }
+.osd .pct { font-feature-settings: "tnum"; min-width: 40px; font-weight: 600; }
+
+.authdim { background: alpha(black, 0.45); }
+.auth { background: #1d1d20; color: #e8e8ea; border-radius: 22px; padding: 24px;
+  border: 1px solid alpha(white, 0.08); min-width: 380px; box-shadow: 0 8px 32px alpha(black, 0.5); }
+.auth .title { font-size: 1.25em; font-weight: 700; }
+.auth .message { color: alpha(white, 0.75); }
+.auth .error { color: #ff7b80; }
+.auth entry { border-radius: 10px; background: alpha(white, 0.10); color: white; min-height: 38px; }
+.auth button { border-radius: 99px; padding: 6px 18px; background: alpha(white, 0.08); border: none; box-shadow: none; color: inherit; }
+.auth button:hover { background: alpha(white, 0.16); }
+.auth button.suggested { background: @accent; color: #0d1420; }
+.auth button.suggested:hover { background: shade(@accent, 1.1); }
+.auth dropdown button { padding: 6px 12px; }
+"""
+
+
+# ---------------------------------------------------------------- helpers
+
+def log(*a):
+    print("pancake-bar:", *a, file=sys.stderr)
+
+
+def icon(name, size=16):
+    img = Gtk.Image.new_from_icon_name(name)
+    img.set_pixel_size(size)
+    return img
+
+
+def label(text="", css=None, xalign=None, ellipsize=False, wrap=False):
+    lb = Gtk.Label(label=text)
+    if css:
+        for c in css.split():
+            lb.add_css_class(c)
+    if xalign is not None:
+        lb.set_xalign(xalign)
+    if ellipsize:
+        lb.set_ellipsize(Pango.EllipsizeMode.END)
+    if wrap:
+        lb.set_wrap(True)
+        lb.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+    return lb
+
+
+def hbox(spacing=0, *children, css=None):
+    b = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=spacing)
+    for c in children:
+        b.append(c)
+    if css:
+        for c in css.split():
+            b.add_css_class(c)
+    return b
+
+
+def vbox(spacing=0, *children, css=None):
+    b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=spacing)
+    for c in children:
+        b.append(c)
+    if css:
+        for c in css.split():
+            b.add_css_class(c)
+    return b
+
+
+def clear(box):
+    while (c := box.get_first_child()) is not None:
+        box.remove(c)
+
+
+def run(argv, env=None):
+    """Fire and forget."""
+    try:
+        launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.STDOUT_SILENCE
+                                              | Gio.SubprocessFlags.STDERR_SILENCE)
+        for k, v in (env or {}).items():
+            launcher.setenv(k, v, True)
+        launcher.spawnv(argv)
+    except GLib.Error as e:
+        log(f"{argv[0]}: {e.message}")
+
+
+def capture(argv, cb, stdin=None):
+    """Run argv, call cb(ok, stdout) on the main loop."""
+    flags = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE
+    if stdin is not None:
+        flags |= Gio.SubprocessFlags.STDIN_PIPE
+    try:
+        proc = Gio.Subprocess.new(argv, flags)
+    except GLib.Error:
+        cb(False, "")
+        return
+
+    def done(p, res):
+        try:
+            _, out, _ = p.communicate_utf8_finish(res)
+        except GLib.Error:
+            cb(False, "")
+            return
+        cb(p.get_successful(), out or "")
+    proc.communicate_utf8_async(stdin, None, done)
+
+
+def nm_split(line):
+    """Split one `nmcli -t` line (':' separated, '\\:' escaped)."""
+    out, cur, esc = [], [], False
+    for ch in line:
+        if esc:
+            cur.append(ch)
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif ch == ":":
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    out.append("".join(cur))
+    return out
+
+
+def stream_lines(argv, on_line, restart_s=3):
+    """Run a long-lived command and call on_line for each line it prints."""
+    try:
+        proc = Gio.Subprocess.new(argv, Gio.SubprocessFlags.STDOUT_PIPE
+                                  | Gio.SubprocessFlags.STDERR_SILENCE)
+    except GLib.Error:
+        return None
+    stream = Gio.DataInputStream.new(proc.get_stdout_pipe())
+
+    def got(s, res):
+        try:
+            line, _ = s.read_line_finish_utf8(res)
+        except GLib.Error:
+            line = None
+        if line is None:
+            if restart_s:
+                GLib.timeout_add_seconds(restart_s,
+                                         lambda: stream_lines(argv, on_line, restart_s) and False)
+            return
+        on_line(line)
+        s.read_line_async(GLib.PRIORITY_DEFAULT, None, got)
+    stream.read_line_async(GLib.PRIORITY_DEFAULT, None, got)
+    return proc
+
+
+class Debounce:
+    def __init__(self, ms, fn):
+        self.ms, self.fn, self.id = ms, fn, 0
+
+    def __call__(self, *_):
+        if self.id:
+            return
+        self.id = GLib.timeout_add(self.ms, self._fire)
+
+    def _fire(self):
+        self.id = 0
+        self.fn()
+        return False
+
+
+def system_bus():
+    try:
+        return Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    except GLib.Error:
+        return None
+
+
+def proxy(bus, name, path, iface, on_change=None):
+    """A D-Bus proxy (None if the service is missing); on_change(proxy) on property changes."""
+    if bus is None:
+        return None
+    try:
+        p = Gio.DBusProxy.new_sync(bus, Gio.DBusProxyFlags.NONE, None, name, path, iface, None)
+    except GLib.Error:
+        return None
+    if p.get_name_owner() is None:
+        return None
+    if on_change:
+        p.connect("g-properties-changed", lambda pr, *_: on_change(pr))
+    return p
+
+
+def prop(p, name, default=None):
+    if p is None:
+        return default
+    v = p.get_cached_property(name)
+    return default if v is None else v.unpack()
+
+
+def set_prop(p, name, variant):
+    if p is None:
+        return
+    p.call("org.freedesktop.DBus.Properties.Set",
+           GLib.Variant("(ssv)", (p.get_interface_name(), name, variant)),
+           Gio.DBusCallFlags.NONE, -1, None, None)
+
+
+# ---------------------------------------------------------------- compositor
+
+class Compositor:
+    """driftwm's IPC socket: one JSON line per request."""
+
+    def __init__(self):
+        self.path = os.environ.get("DRIFTWM_SOCKET") or os.path.join(
+            os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "driftwm",
+            f"ipc-{os.environ.get('WAYLAND_DISPLAY', 'wayland-0')}.sock")
+
+    def request(self, req):
+        try:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.settimeout(0.3)
+                s.connect(self.path)
+                s.sendall(json.dumps(req).encode() + b"\n")
+                buf = b""
+                while not buf.endswith(b"\n"):
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+            reply = json.loads(buf)
+        except (OSError, ValueError):
+            return None
+        return reply.get("Ok") if isinstance(reply, dict) else None
+
+    def state(self):
+        r = self.request("State")
+        return r.get("State") if r else None
+
+    def frames(self):
+        r = self.request("Frames")
+        return r.get("Frames") if r else None
+
+    def action(self, text):
+        return self.request({"Action": text})
+
+    def focus(self, wid):
+        # WindowSelector is untagged: a bare id, not {"Id": n}.
+        return self.request({"Focus": wid})
+
+
+WM = Compositor()
+
+
+# ---------------------------------------------------------------- popovers
+
+class Popover(Gtk.Popover):
+    """A bar popover: our look, keyboard focus while open, and the trigger lit."""
+
+    def __init__(self, bar, trigger, css=""):
+        super().__init__()
+        self.bar = bar
+        self.trigger = trigger
+        self.add_css_class("pancake")
+        for c in css.split():
+            self.add_css_class(c)
+        self.set_has_arrow(False)
+        self.set_parent(trigger)
+        self.connect("show", self._shown)
+        self.connect("realize", lambda *_: self._clear_bar())
+        self.connect("closed", self._closed)
+
+    def popup(self):
+        self._clear_bar()
+        super().popup()
+
+    def _clear_bar(self):
+        """Hang the popover a hint below the bar: the trigger sits inside the
+        bar with a margin, so anchored to it the popover overlapped the bar."""
+        win = self.bar.win
+        if win is None:
+            return
+        ok, b = self.trigger.compute_bounds(win)
+        if ok:
+            below = max(0, round(win.get_height() - (b.get_y() + b.get_height())))
+            self.set_offset(0, below + POPOVER_GAP)
+
+    def _shown(self, *_):
+        self._clear_bar()
+        self.trigger.add_css_class("open")
+        self.bar.popover_opened(self)
+
+    def _closed(self, *_):
+        self.trigger.remove_css_class("open")
+        self.bar.popover_closed(self)
+
+
+# ---------------------------------------------------------------- left: mode
+
+MODES = {
+    # viewfinder state: (label, drawing)
+    "off": ("Map", "map"),
+    "overview": ("Viewfinder", "frame"),
+    "preview": ("Preview", "tiles"),
+    "full": ("Full size", "tiles"),
+    "locked": ("Tiled", "tiles"),
+}
+
+
+class ModeButton(Gtk.Button):
+    def __init__(self):
+        super().__init__()
+        self.add_css_class("mode")
+        self.add_css_class("pill")
+        self.kind = "map"
+        self.area = Gtk.DrawingArea()
+        self.area.set_content_width(16)
+        self.area.set_content_height(16)
+        self.area.set_valign(Gtk.Align.CENTER)
+        self.area.set_draw_func(self.draw)
+        self.text = label("")
+        self.set_child(hbox(0, self.area, self.text))
+        self.connect("clicked", lambda *_: WM.action("viewfinder toggle"))
+        scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL
+                                               | Gtk.EventControllerScrollFlags.DISCRETE)
+        scroll.connect("scroll", self.on_scroll)
+        self.add_controller(scroll)
+        self.update(None)
+
+    def on_scroll(self, ctl, dx, dy):
+        WM.action("viewfinder in" if dy < 0 else "viewfinder out")
+        return True
+
+    def update(self, state):
+        if state is None:
+            self.text.set_text("")
+            self.set_tooltip_text("Compositor not reachable")
+            return
+        vf = state.get("viewfinder") or "off"
+        name, kind = MODES.get(vf, (vf, "map"))
+        zoom = round((state.get("zoom") or 1) * 100)
+        self.text.set_text(name)
+        self.set_tooltip_text(f"{name} · zoom {zoom}%\nclick: all the way in/out · scroll: step")
+        for c in ("tiled",):
+            self.remove_css_class(c)
+        if vf in ("locked", "full"):
+            self.add_css_class("tiled")
+        if kind != self.kind:
+            self.kind = kind
+            self.area.queue_draw()
+
+    def draw(self, area, cr, w, h):
+        fg = self.get_color()
+        cr.set_source_rgba(fg.red, fg.green, fg.blue, fg.alpha)
+        cr.set_line_width(1.5)
+        if self.kind == "frame":  # viewfinder: corner brackets + centre dot
+            m, L = 2.5, 4.5
+            for x, y, sx, sy in ((m, m, 1, 1), (w - m, m, -1, 1), (m, h - m, 1, -1), (w - m, h - m, -1, -1)):
+                cr.move_to(x + sx * L, y)
+                cr.line_to(x, y)
+                cr.line_to(x, y + sy * L)
+            cr.stroke()
+            cr.arc(w / 2, h / 2, 1.6, 0, 6.3)
+            cr.fill()
+        elif self.kind == "tiles":  # tiled: two columns, the right one split
+            g = 1.5
+            rects = ((2, 3, 6 - g / 2, 10), (8 + g / 2, 3, 6 - g / 2, 5 - g / 2),
+                     (8 + g / 2, 8 + g / 2, 6 - g / 2, 5 - g / 2))
+            for x, y, rw, rh in rects:
+                rounded(cr, x, y, rw, rh, 1.2)
+                cr.fill()
+        else:  # map: scattered windows
+            for x, y, rw, rh in ((1.5, 3, 7, 5), (7.5, 6.5, 7, 5), (3, 10, 5, 3.5)):
+                rounded(cr, x, y, rw, rh, 1.2)
+                cr.stroke()
+
+
+def rounded(cr, x, y, w, h, r):
+    r = min(r, w / 2, h / 2)
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -1.5708, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, 1.5708)
+    cr.arc(x + r, y + h - r, r, 1.5708, 3.1416)
+    cr.arc(x + r, y + r, r, 3.1416, 4.7124)
+    cr.close_path()
+
+
+# ---------------------------------------------------------------- left: frames
+
+class Apps:
+    """Wayland app_id -> desktop entry (name and icon), cached."""
+
+    def __init__(self):
+        self.cache = {}
+        self.index = None
+
+    def get(self, app_id):
+        if not app_id:
+            return None
+        if app_id in self.cache:
+            return self.cache[app_id]
+        if self.index is None:
+            self.index = {}
+            for a in Gio.AppInfo.get_all():
+                did = (a.get_id() or "").lower()
+                base = did[:-8] if did.endswith(".desktop") else did
+                keys = [base, base.split(".")[-1], os.path.basename(a.get_executable() or "")]
+                if isinstance(a, DesktopAppInfo):
+                    keys.append(a.get_startup_wm_class())
+                for k in keys:
+                    if k:
+                        self.index.setdefault(k.lower(), a)
+        low = app_id.lower()
+        a = self.index.get(low) or self.index.get(low.split(".")[-1])
+        self.cache[app_id] = a
+        return a
+
+    def name(self, app_id):
+        a = self.get(app_id)
+        return (a.get_name() if a else None) or app_id or "window"
+
+    def icon(self, app_id):
+        a = self.get(app_id)
+        return a.get_icon() if a else None
+
+
+APPS = Apps()
+
+
+class Frames(Gtk.Box):
+    """Saved-frame numbers + "+", with one shared minimap popover on hover.
+
+    click: go there ("+": save the current view under the next free number)
+    middle-click: put the current view under this number
+    right-click: forget this number
+    In the minimap: click a window = go to it, a frame's empty part = go there.
+    """
+
+    def __init__(self, bar):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL)
+        self.bar = bar
+        self.add_css_class("frames")
+        self.table = {"frames": [], "windows": [], "view": [0, 0, 0, 0], "current": None}
+        self.shown = None
+        self.buttons = {}
+        self.hl = ""
+        self.hover_win = -1
+        self.in_module = self.in_popup = False
+        self.hide_id = 0
+        self.xf = None
+        self.icon_sig = None
+        self.fresh = None
+        self.btnbox = hbox(2)
+        self.append(self.btnbox)
+
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", lambda *_: self.set_in_module(True))
+        motion.connect("leave", lambda *_: self.set_in_module(False))
+        self.add_controller(motion)
+
+        self.pop = Gtk.Popover()
+        self.pop.add_css_class("pancake")
+        self.pop.add_css_class("minimap")
+        self.pop.set_has_arrow(False)
+        self.pop.set_autohide(False)
+        self.pop.set_position(Gtk.PositionType.BOTTOM)
+        self.pop.set_offset(0, 4)
+        self.pop.set_parent(self)
+
+        self.area = Gtk.DrawingArea()
+        self.area.set_content_width(MAP_W)
+        self.area.set_content_height(MAP_H)
+        self.area.set_draw_func(self.draw)
+        self.icons = Gtk.Fixed()
+        self.icons.set_can_target(False)
+        stage = Gtk.Overlay()
+        stage.add_css_class("map")
+        stage.set_child(self.area)
+        stage.add_overlay(self.icons)
+        stage.set_overflow(Gtk.Overflow.HIDDEN)
+
+        box = vbox(0, stage)
+        self.pop.set_child(box)
+
+        pm = Gtk.EventControllerMotion()
+        pm.connect("enter", self.on_pop_enter)
+        pm.connect("leave", self.on_pop_leave)
+        pm.connect("motion", self.on_map_motion)
+        self.area.add_controller(pm)
+        bm = Gtk.EventControllerMotion()  # the whole popover counts as inside
+        bm.connect("enter", lambda *_: (setattr(self, "in_popup", True), self.cancel_hide()))
+        bm.connect("leave", self.on_pop_leave)
+        box.add_controller(bm)
+        click = Gtk.GestureClick()
+        click.connect("pressed", self.on_map_press)
+        self.area.add_controller(click)
+
+    # ----- data
+    def next_free(self):
+        names = {f["name"] for f in self.table["frames"]}
+        n = 1
+        while str(n) in names:
+            n += 1
+        return str(n)
+
+    def update(self, table):
+        if table is None:
+            return
+        self.table = table
+        names = [f["name"] for f in table["frames"]]
+        if names != self.shown:
+            self.shown = names
+            self.rebuild(names)
+        current = table.get("current")
+        for name, b in self.buttons.items():
+            if name == current:
+                b.add_css_class("active")
+            else:
+                b.remove_css_class("active")
+        new = self.buttons.get(NEW_FRAME)
+        if new is not None:
+            if current:
+                new.add_css_class("saved")
+                new.set_tooltip_text(f"This view is saved as {current}")
+            else:
+                new.remove_css_class("saved")
+                new.set_tooltip_text(f"Save this view as {self.next_free()}")
+        self.relayout()
+        if self.pop.get_visible():
+            self.area.queue_draw()
+
+    def rebuild(self, names):
+        clear(self.btnbox)
+        self.buttons = {}
+        for name in names + [NEW_FRAME]:
+            if name == NEW_FRAME:
+                b = Gtk.Button()
+                img = icon("list-add-symbolic", 14)
+                b.set_child(img)
+                b.add_css_class("new")
+            else:
+                b = Gtk.Button(label=name)
+            b.set_focus_on_click(False)
+            b.connect("clicked", self.on_click, name)
+            g = Gtk.GestureClick(button=0)  # middle / right (the button keeps left)
+            g.connect("pressed", self.on_other_button, name)
+            b.add_controller(g)
+            b.other_click = lambda n, name=name: self.other_click(n, name)
+            m = Gtk.EventControllerMotion()
+            m.connect("enter", lambda *_a, n=name: self.set_highlight(n))
+            b.add_controller(m)
+            if name == self.fresh:
+                b.add_css_class("fresh")
+                GLib.timeout_add(900, lambda b=b: b.remove_css_class("fresh") or False)
+                self.fresh = None
+            self.btnbox.append(b)
+            self.buttons[name] = b
+
+    def on_click(self, _button, name):
+        if name == NEW_FRAME:
+            if self.table.get("current"):
+                b = self.buttons.get(self.table["current"])
+                if b is not None:  # already saved: point at its number
+                    b.add_css_class("fresh")
+                    GLib.timeout_add(900, lambda: b.remove_css_class("fresh") or False)
+                return
+            self.fresh = self.next_free()
+            WM.action("frame-save")
+        else:
+            WM.action(f"frame-go {name}")
+            self.hide()
+        self.bar.refresh_soon()
+
+    def on_other_button(self, gesture, n, x, y, name):
+        self.other_click(gesture.get_current_button(), name)
+
+    def other_click(self, btn, name):
+        if name == NEW_FRAME or btn == 1:
+            return
+        if btn == 2:
+            self.fresh = name
+            WM.action(f"frame-save {name}")
+            self.shown = None  # rebuild, so the number flashes
+        elif btn == 3:
+            WM.action(f"frame-forget {name}")
+        self.bar.refresh_soon()
+
+    # ----- hover
+    def set_highlight(self, name):
+        self.hl = name
+        for n, b in self.buttons.items():
+            if n == name:
+                b.add_css_class("hover")
+            else:
+                b.remove_css_class("hover")
+        self.area.queue_draw()
+
+    def set_in_module(self, inside):
+        self.in_module = inside
+        if inside:
+            self.cancel_hide()
+            self.update(WM.frames())
+            if self.table["windows"] or self.table["frames"]:
+                self.pop.popup()
+        else:
+            if not self.in_popup:
+                self.set_highlight("")
+            self.schedule_hide()
+
+    def on_pop_enter(self, *_):
+        self.in_popup = True
+        self.cancel_hide()
+        self.area.queue_draw()
+
+    def on_pop_leave(self, *_):
+        self.in_popup = False
+        self.hover_win = -1
+        self.set_highlight("")
+        self.schedule_hide()
+
+    def cancel_hide(self):
+        if self.hide_id:
+            GLib.source_remove(self.hide_id)
+            self.hide_id = 0
+
+    def schedule_hide(self):
+        self.cancel_hide()
+        self.hide_id = GLib.timeout_add(HIDE_MS, self.on_hide)
+
+    def on_hide(self):
+        self.hide_id = 0
+        if not self.in_module and not self.in_popup:
+            self.hide()
+        return False
+
+    def hide(self):
+        self.cancel_hide()
+        self.pop.popdown()
+        self.in_popup = False
+        self.hover_win = -1
+        self.set_highlight("")
+
+    # ----- minimap
+    def relayout(self):
+        """Fit the table into the map (its height follows the table's shape)
+        and put an app icon on each window big enough to carry one."""
+        t = self.table
+        rects = [w["rect"] for w in t["windows"]] + [f["rect"] for f in t["frames"]] + [t["view"]]
+        rects = [r for r in rects if r[2] > 0 and r[3] > 0]
+        if not rects:
+            self.xf = None
+            return
+        x0 = min(r[0] for r in rects)
+        y0 = min(r[1] for r in rects)
+        x1 = max(r[0] + r[2] for r in rects)
+        y1 = max(r[1] + r[3] for r in rects)
+        pad = 0.06 * max(x1 - x0, y1 - y0)
+        x0, y0, x1, y1 = x0 - pad, y0 - pad, x1 + pad, y1 + pad
+        aw = MAP_W
+        ah = int(min(MAP_H_MAX, max(MAP_H_MIN, aw * (y1 - y0) / (x1 - x0))))
+        if self.area.get_content_height() != ah:
+            self.area.set_content_height(ah)
+        s = min(aw / (x1 - x0), ah / (y1 - y0))
+        ox = (aw - (x1 - x0) * s) / 2 - x0 * s
+        oy = (ah - (y1 - y0) * s) / 2 - y0 * s
+        self.xf = (s, ox, oy)
+
+        sig = (round(s, 4), round(ox), round(oy),
+               tuple((w["app_id"], tuple(round(v) for v in w["rect"])) for w in t["windows"]))
+        if sig == self.icon_sig:
+            return
+        self.icon_sig = sig
+        while (c := self.icons.get_first_child()) is not None:
+            self.icons.remove(c)
+        for w in t["windows"]:
+            rx, ry, rw, rh = w["rect"]
+            pw, ph = rw * s, rh * s
+            size = int(min(32, min(pw, ph) * 0.5))
+            if size < 12:
+                continue
+            gicon = APPS.icon(w["app_id"])
+            img = Gtk.Image.new_from_gicon(gicon) if gicon else \
+                Gtk.Image.new_from_icon_name("application-x-executable")
+            img.set_pixel_size(size)
+            self.icons.put(img, ox + rx * s + (pw - size) / 2, oy + ry * s + (ph - size) / 2)
+
+    def to_canvas(self, x, y):
+        if not self.xf:
+            return None
+        s, ox, oy = self.xf
+        return (x - ox) / s, (y - oy) / s
+
+    def win_at(self, x, y):
+        p = self.to_canvas(x, y)
+        if p is None:
+            return -1
+        wins = self.table["windows"]
+        for i in range(len(wins) - 1, -1, -1):
+            rx, ry, rw, rh = wins[i]["rect"]
+            if rx <= p[0] < rx + rw and ry <= p[1] < ry + rh:
+                return i
+        return -1
+
+    def frame_at(self, x, y):
+        p = self.to_canvas(x, y)
+        if p is None:
+            return None
+        for f in reversed(self.table["frames"]):
+            rx, ry, rw, rh = f["rect"]
+            if rx <= p[0] < rx + rw and ry <= p[1] < ry + rh:
+                return f
+        return None
+
+    def on_map_motion(self, ctl, x, y):
+        hit = self.win_at(x, y)
+        if hit != self.hover_win:
+            self.hover_win = hit
+            self.area.queue_draw()
+        f = self.frame_at(x, y) if hit < 0 else None
+        name = f["name"] if f else ""
+        if name != self.hl:
+            self.set_highlight(name)
+
+    def on_map_press(self, gesture, n, x, y):
+        hit = self.win_at(x, y)
+        if hit >= 0:
+            WM.focus(self.table["windows"][hit]["id"])
+        else:
+            f = self.frame_at(x, y)
+            if not f:
+                return
+            WM.action(f"frame-go {f['name']}")
+        self.hide()
+        self.bar.refresh_soon()
+
+    def draw(self, area, cr, aw, ah):
+        t = self.table
+        if not self.xf:
+            return
+        s, ox, oy = self.xf
+        a = ACCENT
+        is_new = self.hl == NEW_FRAME
+        hovered = next((f for f in t["frames"] if f["name"] == self.hl), None)
+        current = t.get("current")
+
+        # the table: a faint dot grid, one dot per screen-sized cell corner
+        vw, vh = t["view"][2] or 1440, t["view"][3] or 900
+        step = max(vw * s / 4, 10)
+        cr.set_source_rgba(1, 1, 1, 0.06)
+        gx0 = ox % step
+        gy0 = oy % step
+        y = gy0
+        while y < ah:
+            x = gx0
+            while x < aw:
+                cr.arc(x, y, 0.9, 0, 6.2832)
+                cr.fill()
+                x += step
+            y += step
+
+        def path(r, rad=3.0):
+            rounded(cr, ox + r[0] * s, oy + r[1] * s, max(r[2] * s, 1), max(r[3] * s, 1), rad)
+
+        # saved frames: a tint under the windows, the outline over them
+        for f in t["frames"]:
+            hot = f is hovered
+            path(f["rect"], 6)
+            cr.set_source_rgba(*a, 0.22 if hot else 0.12 if f["name"] == current else 0.07)
+            cr.fill()
+
+        # windows: solid cards (icons are drawn over them by the overlay)
+        for i, w in enumerate(t["windows"]):
+            hot = i == self.hover_win
+            path(w["rect"], 4)
+            if hot:
+                cr.set_source_rgba(0.36, 0.38, 0.44, 1)
+            elif w.get("is_focused"):
+                cr.set_source_rgba(0.27, 0.28, 0.32, 1)
+            else:
+                cr.set_source_rgba(0.21, 0.21, 0.24, 1)
+            cr.fill_preserve()
+            cr.set_line_width(1.5 if hot else 1)
+            cr.set_source_rgba(1, 1, 1, 0.55 if hot else 0.16)
+            cr.stroke()
+
+        for f in t["frames"]:
+            hot = f is hovered
+            here = f["name"] == current
+            path(f["rect"], 6)
+            cr.set_line_width(2 if hot else 1.5)
+            cr.set_source_rgba(*a, 1.0 if hot else 0.8 if here else 0.55)
+            cr.stroke()
+
+        # the current view: dashed, accent when "+" would save it
+        cr.save()
+        cr.set_line_width(2 if is_new else 1.2)
+        cr.set_dash([4, 3])
+        path(t["view"], 6)
+        if is_new and not current:
+            cr.set_source_rgba(*a, 0.18)
+            cr.fill_preserve()
+            cr.set_source_rgb(*a)
+        else:
+            cr.set_source_rgba(1, 1, 1, 0.7)
+        cr.stroke()
+        cr.restore()
+
+        # number badges on top of everything
+        cr.select_font_face("sans-serif", 0, 1)
+        cr.set_font_size(11)
+        badges = [(f["rect"], f["name"], f is hovered or f["name"] == current) for f in t["frames"]]
+        if is_new and not current:
+            badges.append((t["view"], self.next_free(), True))
+        for r, name, strong in badges:
+            ext = cr.text_extents(name)
+            bw, bh = max(ext.x_advance + 10, 18), 16
+            bx, by = ox + r[0] * s + 4, oy + r[1] * s + 4
+            rounded(cr, bx, by, bw, bh, 8)
+            cr.set_source_rgba(*a, 1.0 if strong else 0.8)
+            cr.fill()
+            cr.set_source_rgb(0.05, 0.08, 0.13)
+            cr.move_to(bx + (bw - ext.x_advance) / 2 - ext.x_bearing, by + 12)
+            cr.show_text(name)
+
+
+# ---------------------------------------------------------------- notifications (dunst)
+
+class Dunst:
+    """dunst's control interface: Do Not Disturb, history, counts."""
+
+    def __init__(self, on_change):
+        self.on_change = on_change
+        self.p = None
+        self.connect()
+
+    def connect(self):
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        except GLib.Error:
+            return
+        self.p = proxy(bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                       "org.dunstproject.cmd0", lambda *_: self.on_change())
+        if self.p:
+            self.p.connect("g-signal", lambda *_: self.on_change())
+
+    @property
+    def ok(self):
+        return self.p is not None and self.p.get_name_owner() is not None
+
+    def paused(self):
+        return bool(prop(self.p, "paused", False))
+
+    def set_paused(self, on):
+        set_prop(self.p, "paused", GLib.Variant("b", on))
+
+    def history_len(self):
+        return int(prop(self.p, "historyLength", 0) or 0)
+
+    def history(self, cb):
+        if not self.ok:
+            cb([])
+            return
+
+        def done(p, res):
+            try:
+                (items,) = p.call_finish(res).unpack()
+            except GLib.Error:
+                items = []
+            out = []
+            for it in items:
+                def get(k):
+                    v = it.get(k)
+                    return v.get("data") if isinstance(v, dict) else v
+                out.append({"id": get("id"), "app": get("appname") or "",
+                            "summary": get("summary") or "", "body": get("body") or "",
+                            "ts": get("timestamp") or 0})
+            cb(out)
+        self.p.call("NotificationListHistory", None, Gio.DBusCallFlags.NONE, -1, None, done)
+
+    def clear(self):
+        if self.ok:
+            self.p.call("NotificationClearHistory", None, Gio.DBusCallFlags.NONE, -1, None, None)
+
+    def remove(self, nid):
+        if self.ok:
+            self.p.call("NotificationRemoveFromHistory", GLib.Variant("(u)", (nid,)),
+                        Gio.DBusCallFlags.NONE, -1, None, None)
+
+
+def ago(ts_us):
+    if not ts_us:
+        return ""
+    s = max(0, (GLib.get_monotonic_time() - ts_us) / 1e6)
+    if s < 60:
+        return "now"
+    if s < 3600:
+        return f"{int(s // 60)} min ago"
+    if s < 86400:
+        return f"{int(s // 3600)} h ago"
+    return f"{int(s // 86400)} d ago"
+
+
+# ---------------------------------------------------------------- centre: clock
+
+class Clock(Gtk.Button):
+    def __init__(self, bar):
+        super().__init__()
+        self.bar = bar
+        self.add_css_class("clock")
+        self.add_css_class("pill")
+        self.text = label("")
+        self.dot = Gtk.Box()
+        self.dot.add_css_class("dot")
+        self.dot.set_valign(Gtk.Align.CENTER)
+        self.dnd = icon("notifications-disabled-symbolic", 14)
+        self.dnd.set_margin_start(6)
+        self.set_child(hbox(0, self.text, self.dot, self.dnd))
+        self.dunst = Dunst(self.on_dunst)
+        self.card = None
+        self.media = Media(lambda: self.card and self.card.refresh())
+        self.pop = Popover(bar, self, "cal")
+        self.pop.set_child(self.build())
+        self.pop.connect("show", lambda *_: self.on_open())
+        self.connect("clicked", lambda *_: self.pop.popup())
+        self.tick()
+        self.on_dunst()
+
+    def tick(self):
+        now = GLib.DateTime.new_now_local()
+        self.text.set_text(now.format("%a %-d %b  %H:%M"))
+        self.set_tooltip_text(now.format("%A %-d %B %Y"))
+        GLib.timeout_add((60 - now.get_second()) * 1000 + 50, lambda: self.tick() and False)
+
+    def on_dunst(self):
+        self.dot.set_visible(self.dunst.ok and self.dunst.history_len() > 0 and not self.dunst.paused())
+        self.dnd.set_visible(self.dunst.ok and self.dunst.paused())
+        if self.pop.get_visible():
+            self.fill_notes()
+        self.bar.dunst_changed()
+
+    def build(self):
+        self.notes = vbox(8)
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc.set_propagate_natural_height(True)
+        sc.set_max_content_height(420)
+        sc.set_min_content_height(260)
+        sc.set_child(self.notes)
+        sc.set_vexpand(True)
+        self.dnd_switch = Gtk.Switch()
+        self.dnd_switch.set_valign(Gtk.Align.CENTER)
+        self.dnd_switch.connect("notify::active", self.on_dnd)
+        clear_btn = Gtk.Button(label="Clear")
+        clear_btn.connect("clicked", lambda *_: self.dunst.clear())
+        self.clear_btn = clear_btn
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        footer = hbox(8, label("Do Not Disturb"), self.dnd_switch, spacer, clear_btn, css="footer")
+        self.card = MediaCard(self.media)
+        left = vbox(10, self.card, sc, footer, css="notes")
+
+        self.weekday = label("", "weekday", xalign=0)
+        self.date = label("", "date", xalign=0)
+        self.cal = Gtk.Calendar()
+        right = vbox(4, self.weekday, self.date, self.cal)
+        right.set_margin_start(4)
+        sep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
+        return hbox(0, left, sep, right)
+
+    def on_open(self):
+        now = GLib.DateTime.new_now_local()
+        self.weekday.set_text(now.format("%A"))
+        self.date.set_text(now.format("%-d %B %Y"))
+        if hasattr(self.cal, "set_date"):
+            self.cal.set_date(now)
+        else:
+            self.cal.select_day(now)
+        self.fill_notes()
+
+    def on_dnd(self, sw, _):
+        if sw.get_active() != self.dunst.paused():
+            self.dunst.set_paused(sw.get_active())
+
+    def fill_notes(self):
+        self.dnd_switch.set_sensitive(self.dunst.ok)
+        self.dnd_switch.set_active(self.dunst.paused())
+
+        def got(items):
+            clear(self.notes)
+            self.clear_btn.set_visible(bool(items))  # nothing to clear: no button
+            if not self.dunst.ok:
+                msg = "No notification service running"
+            elif not items:
+                msg = "No notifications"
+            else:
+                msg = None
+            if msg:
+                e = vbox(8, icon("preferences-system-notifications-symbolic", 48), label(msg, "empty"))
+                e.set_valign(Gtk.Align.CENTER)
+                e.set_vexpand(True)
+                e.set_opacity(0.6)
+                self.notes.append(e)
+                return
+            for it in items[:50]:
+                close = Gtk.Button()
+                close.set_child(icon("window-close-symbolic", 12))
+                close.set_valign(Gtk.Align.START)
+                close.connect("clicked", lambda _b, i=it["id"]: self.dunst.remove(i))
+                head = hbox(6, label(f"{it['app']} · {ago(it['ts'])}", "app", xalign=0, ellipsize=True))
+                head.get_first_child().set_hexpand(True)
+                head.append(close)
+                col = vbox(2, head, label(it["summary"], "summary", xalign=0, wrap=True))
+                if it["body"]:
+                    b = label("", "body", xalign=0, wrap=True)
+                    b.set_markup(it["body"]) if _valid_markup(it["body"]) else b.set_text(it["body"])
+                    b.set_lines(4)
+                    b.set_ellipsize(Pango.EllipsizeMode.END)
+                    col.append(b)
+                col.add_css_class("note")
+                self.notes.append(col)
+        self.dunst.history(got)
+
+
+def _valid_markup(text):
+    try:
+        Pango.parse_markup(text, -1, "\0")
+        return True
+    except GLib.Error:
+        return False
+
+
+# ---------------------------------------------------------------- right: tray (StatusNotifierItem)
+
+WATCHER_XML = """
+<node><interface name="org.kde.StatusNotifierWatcher">
+  <method name="RegisterStatusNotifierItem"><arg type="s" direction="in"/></method>
+  <method name="RegisterStatusNotifierHost"><arg type="s" direction="in"/></method>
+  <property name="RegisteredStatusNotifierItems" type="as" access="read"/>
+  <property name="IsStatusNotifierHostRegistered" type="b" access="read"/>
+  <property name="ProtocolVersion" type="i" access="read"/>
+  <signal name="StatusNotifierItemRegistered"><arg type="s"/></signal>
+  <signal name="StatusNotifierItemUnregistered"><arg type="s"/></signal>
+  <signal name="StatusNotifierHostRegistered"/>
+</interface></node>"""
+
+
+class Tray(Gtk.Box):
+    """A StatusNotifierItem host, and the watcher too when nobody else is."""
+
+    def __init__(self, bar):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL)
+        self.bar = bar
+        self.items = {}  # "bus/path" -> TrayItem
+        self.watches = {}
+        try:
+            self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        except GLib.Error:
+            return
+        self.own_watcher = False
+        self.reg_id = 0
+        Gio.bus_own_name_on_connection(self.bus, "org.kde.StatusNotifierWatcher",
+                                       Gio.BusNameOwnerFlags.NONE, self.on_acquired, self.on_lost)
+
+    # -- as the watcher
+    def on_acquired(self, conn, name):
+        self.own_watcher = True
+        node = Gio.DBusNodeInfo.new_for_xml(WATCHER_XML)
+        self.reg_id = conn.register_object("/StatusNotifierWatcher", node.interfaces[0],
+                                           self.on_call, self.on_get, None)
+
+    def on_lost(self, conn, name):
+        # Another watcher exists (or appeared): be a host of it instead.
+        if self.reg_id:
+            conn.unregister_object(self.reg_id)
+            self.reg_id = 0
+        self.own_watcher = False
+        self.bus.signal_subscribe("org.kde.StatusNotifierWatcher", "org.kde.StatusNotifierWatcher",
+                                  None, "/StatusNotifierWatcher", None, Gio.DBusSignalFlags.NONE,
+                                  self.on_watcher_signal)
+        host = f"org.kde.StatusNotifierHost-{os.getpid()}"
+        Gio.bus_own_name_on_connection(self.bus, host, Gio.BusNameOwnerFlags.NONE, None, None)
+        self.bus.call("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher",
+                      "org.kde.StatusNotifierWatcher", "RegisterStatusNotifierHost",
+                      GLib.Variant("(s)", (host,)), None, Gio.DBusCallFlags.NONE, -1, None, None)
+        self.bus.call("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher",
+                      "org.freedesktop.DBus.Properties", "Get",
+                      GLib.Variant("(ss)", ("org.kde.StatusNotifierWatcher",
+                                            "RegisteredStatusNotifierItems")),
+                      None, Gio.DBusCallFlags.NONE, -1, None, self.on_existing)
+
+    def on_existing(self, bus, res):
+        try:
+            (items,) = bus.call_finish(res).unpack()
+        except GLib.Error:
+            return
+        for it in items:
+            self.add_item(it)
+
+    def on_watcher_signal(self, conn, sender, path, iface, sig, params):
+        (arg,) = params.unpack() if params.n_children() else ("",)
+        if sig == "StatusNotifierItemRegistered":
+            self.add_item(arg)
+        elif sig == "StatusNotifierItemUnregistered":
+            self.remove_item(arg)
+
+    def on_call(self, conn, sender, path, iface, method, params, inv):
+        (arg,) = params.unpack()
+        if method == "RegisterStatusNotifierItem":
+            key = f"{sender}{arg}" if arg.startswith("/") else (
+                f"{arg}/StatusNotifierItem" if "/" not in arg else arg)
+            self.add_item(key)
+            conn.emit_signal(None, "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher",
+                             "StatusNotifierItemRegistered", GLib.Variant("(s)", (key,)))
+        elif method == "RegisterStatusNotifierHost":
+            conn.emit_signal(None, "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher",
+                             "StatusNotifierHostRegistered", None)
+        inv.return_value(None)
+
+    def on_get(self, conn, sender, path, iface, name):
+        if name == "RegisteredStatusNotifierItems":
+            return GLib.Variant("as", list(self.items))
+        if name == "IsStatusNotifierHostRegistered":
+            return GLib.Variant("b", True)
+        if name == "ProtocolVersion":
+            return GLib.Variant("i", 0)
+        return None
+
+    # -- items
+    def add_item(self, key):
+        if key in self.items:
+            return
+        i = key.find("/")
+        bus, path = (key[:i], key[i:]) if i > 0 else (key, "/StatusNotifierItem")
+        item = TrayItem(self, bus, path)
+        self.items[key] = item
+        self.append(item)
+        self.watches[key] = Gio.bus_watch_name_on_connection(
+            self.bus, bus, Gio.BusNameWatcherFlags.NONE, None,
+            lambda *_a, k=key: self.remove_item(k))
+
+    def remove_item(self, key):
+        item = self.items.pop(key, None)
+        if item:
+            self.remove(item)
+            if self.own_watcher:
+                self.bus.emit_signal(None, "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher",
+                                     "StatusNotifierItemUnregistered", GLib.Variant("(s)", (key,)))
+        w = self.watches.pop(key, None)
+        if w:
+            Gio.bus_unwatch_name(w)
+
+
+class TrayItem(Gtk.Button):
+    def __init__(self, tray, bus, path):
+        super().__init__()
+        self.tray, self.bus_name, self.path = tray, bus, path
+        self.add_css_class("trayitem")
+        self.props_ = {}
+        self.img = Gtk.Image()
+        self.img.set_pixel_size(16)
+        self.set_child(self.img)
+        self.set_visible(False)
+        # left = the button's own click (an extra gesture never sees a left
+        # release: GtkButton claims it); middle/right via a gesture
+        self.connect("clicked", lambda *_: self.on_click(None, 1))
+        g = Gtk.GestureClick(button=0)
+        g.connect("pressed", lambda gst, *_: gst.get_current_button() != 1
+                  and self.on_click(None, gst.get_current_button()))
+        self.add_controller(g)
+        self.other_click = lambda n: self.on_click(None, n)
+        self.menu_pop = None
+        tray.bus.signal_subscribe(bus, "org.kde.StatusNotifierItem", None, path, None,
+                                  Gio.DBusSignalFlags.NONE, lambda *_: self.reload())
+        self.reload()
+
+    def call(self, method, args=None, cb=None, iface="org.kde.StatusNotifierItem", path=None):
+        self.tray.bus.call(self.bus_name, path or self.path, iface, method, args, None,
+                           Gio.DBusCallFlags.NONE, 3000, None, cb)
+
+    def reload(self):
+        def done(bus, res):
+            try:
+                (props,) = bus.call_finish(res).unpack()
+            except GLib.Error:
+                return
+            self.props_ = props
+            self.render()
+        self.call("GetAll", GLib.Variant("(s)", ("org.kde.StatusNotifierItem",)), done,
+                  iface="org.freedesktop.DBus.Properties")
+
+    def render(self):
+        p = self.props_
+        status = p.get("Status", "Active")
+        self.set_visible(status != "Passive")
+        name = p.get("AttentionIconName") if status == "NeedsAttention" else None
+        name = name or p.get("IconName") or ""
+        theme_path = p.get("IconThemePath") or ""
+        theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+        if theme_path and theme_path not in theme.get_search_path():
+            theme.add_search_path(theme_path)
+        if name and (name.startswith("/") and os.path.exists(name)):
+            self.img.set_from_file(name)
+        elif name and theme.has_icon(name):
+            self.img.set_from_icon_name(name)
+        else:
+            tex = pixmap_texture(p.get("IconPixmap") or [], 16 * self.get_scale_factor())
+            if tex:
+                self.img.set_from_paintable(tex)
+            else:
+                self.img.set_from_icon_name(name or "application-x-executable-symbolic")
+        tip = p.get("ToolTip")
+        title = p.get("Title") or ""
+        if tip and len(tip) >= 4 and (tip[2] or tip[3]):
+            title = tip[2] + (f"\n{tip[3]}" if tip[3] else "")
+        self.set_tooltip_text(title or None)
+
+    def on_click(self, _gesture, btn):
+        if btn == 1 and not self.props_.get("ItemIsMenu", False):
+            def done(bus, res):
+                try:
+                    bus.call_finish(res)
+                except GLib.Error:
+                    self.show_menu()
+            self.call("Activate", GLib.Variant("(ii)", (0, 0)), done)
+        elif btn == 2:
+            self.call("SecondaryActivate", GLib.Variant("(ii)", (0, 0)))
+        else:
+            self.show_menu()
+
+    def show_menu(self):
+        mpath = self.props_.get("Menu")
+        if not mpath:
+            self.call("ContextMenu", GLib.Variant("(ii)", (0, 0)))
+            return
+        self.call("AboutToShow", GLib.Variant("(i)", (0,)), None, iface="com.canonical.dbusmenu",
+                  path=mpath)
+
+        def got(bus, res):
+            try:
+                _rev, layout = bus.call_finish(res).unpack()
+            except GLib.Error:
+                return
+            if self.menu_pop is None:
+                self.menu_pop = Popover(self.tray.bar, self, "traymenu")
+            self.menu_stack = [layout]
+            self.fill_menu()
+            self.menu_pop.popup()
+        self.call("GetLayout", GLib.Variant("(iias)", (0, -1, [])), got,
+                  iface="com.canonical.dbusmenu", path=mpath)
+
+    def fill_menu(self):
+        node = self.menu_stack[-1]
+        box = vbox(0)
+        if len(self.menu_stack) > 1:
+            back = Gtk.Button()
+            back.set_child(hbox(8, icon("go-previous-symbolic", 14), label("Back", xalign=0)))
+            back.connect("clicked", lambda *_: (self.menu_stack.pop(), self.fill_menu()))
+            box.append(back)
+            box.append(Gtk.Separator())
+        for child in node[2]:
+            cid, props, kids = child
+            if not props.get("visible", True):
+                continue
+            if props.get("type") == "separator":
+                box.append(Gtk.Separator())
+                continue
+            text = (props.get("label") or "").replace("__", "\0").replace("_", "").replace("\0", "_")
+            row = hbox(8)
+            toggle = props.get("toggle-type")
+            if toggle:
+                mark = icon("object-select-symbolic", 14)
+                mark.set_opacity(1 if props.get("toggle-state") == 1 else 0)
+                row.append(mark)
+            if props.get("icon-name"):
+                row.append(icon(props["icon-name"], 16))
+            lb = label(text, xalign=0)
+            lb.set_hexpand(True)
+            row.append(lb)
+            if props.get("children-display") == "submenu" or kids:
+                row.append(icon("go-next-symbolic", 14))
+            b = Gtk.Button()
+            b.set_child(row)
+            b.set_sensitive(props.get("enabled", True))
+            b.connect("clicked", self.on_menu_item, child)
+            box.append(b)
+        self.menu_pop.set_child(box)
+
+    def on_menu_item(self, _b, child):
+        cid, props, kids = child
+        mpath = self.props_.get("Menu")
+        if kids or props.get("children-display") == "submenu":
+            if not kids:
+                return
+            self.menu_stack.append(child)
+            self.fill_menu()
+            return
+        self.call("Event", GLib.Variant("(isvu)", (cid, "clicked", GLib.Variant("i", 0),
+                                                   int(time.time()))),
+                  None, iface="com.canonical.dbusmenu", path=mpath)
+        self.menu_pop.popdown()
+
+
+def pixmap_texture(pixmaps, want):
+    """The SNI IconPixmap (ARGB32, network order) closest to `want` px."""
+    best = None
+    for w, h, data in pixmaps:
+        if w <= 0 or h <= 0 or len(data) < w * h * 4:
+            continue
+        if best is None or abs(w - want) < abs(best[0] - want):
+            best = (w, h, bytes(data))
+    if not best:
+        return None
+    w, h, data = best
+    return Gdk.MemoryTexture.new(w, h, Gdk.MemoryFormat.A8R8G8B8, GLib.Bytes.new(data), w * 4)
+
+
+# ---------------------------------------------------------------- system services
+
+class Audio:
+    """The default output via PipeWire (wpctl), outputs via pactl, live with `pactl subscribe`."""
+
+    def __init__(self, on_change):
+        self.on_change = on_change
+        self.volume, self.muted, self.ok = 0.0, False, False
+        self.mic, self.mic_muted, self.mic_ok = 0.0, False, False
+        self.recording = []  # apps capturing from a microphone
+        self.sinks, self.default = [], ""
+        self.refresh()
+        stream_lines(["pactl", "subscribe"], self.on_event)
+        self._deb = Debounce(60, self.refresh)
+
+    def on_event(self, line):
+        if "sink" in line or "source" in line or "server" in line:
+            self._deb()
+
+    def refresh(self):
+        def got(ok, out):
+            self.ok = ok and out.startswith("Volume:")
+            if self.ok:
+                parts = out.split()
+                self.volume = float(parts[1])
+                self.muted = "[MUTED]" in out
+            capture(["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"], got_mic)
+            capture(["pactl", "-f", "json", "list", "source-outputs"], got_rec)
+
+        def got_rec(ok, out):
+            try:
+                outs = json.loads(out) if ok else []
+            except ValueError:
+                outs = []
+            apps = []
+            for o in outs:
+                pr = o.get("properties", {})
+                # level meters (pavucontrol, our own sliders) aren't recording
+                if pr.get("stream.monitor") == "true" or o.get("source", "").endswith(".monitor") \
+                        or pr.get("media.class") == "Stream/Input/Monitor":
+                    continue
+                name = pr.get("application.name") or pr.get("application.process.binary") or "An app"
+                if name not in apps:
+                    apps.append(name)
+            if apps != self.recording:
+                self.recording = apps
+                self.on_change()
+
+        def got_mic(ok, out):
+            self.mic_ok = ok and out.startswith("Volume:")
+            if self.mic_ok:
+                self.mic = float(out.split()[1])
+                self.mic_muted = "[MUTED]" in out
+            self.on_change()
+        capture(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], got)
+
+    def set_mic(self, v):
+        self.mic = max(0.0, min(1.0, v))
+        run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", f"{self.mic:.3f}"])
+        if self.mic_muted and v > 0:
+            self.mic_muted = False
+            run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"])
+
+    def toggle_mic(self):
+        self.mic_muted = not self.mic_muted
+        run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"])
+
+    def mic_icon(self):
+        return ("microphone-sensitivity-muted-symbolic" if self.mic_muted or self.mic <= 0.001
+                else "audio-input-microphone-symbolic")
+
+    def set_volume(self, v):
+        v = max(0.0, min(1.0, v))
+        self.volume = v
+        run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{v:.3f}"])
+        if self.muted and v > 0:
+            self.muted = False
+            run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+
+    def toggle_mute(self):
+        self.muted = not self.muted
+        run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+
+    def list_sinks(self, cb):
+        def got_default(ok, out):
+            self.default = out.strip()
+
+            def got(ok2, out2):
+                try:
+                    sinks = json.loads(out2) if ok2 else []
+                except ValueError:
+                    sinks = []
+                self.sinks = []
+                for sk in sinks:
+                    ports = {pt.get("name"): pt for pt in sk.get("ports", [])}
+                    port = ports.get(sk.get("active_port")) or {}
+                    # unplugged HDMI and headphone jacks aren't choices
+                    if port.get("availability") == "not available" and sk.get("name") != self.default:
+                        continue
+                    pr = sk.get("properties", {})
+                    text = (port.get("description") or pr.get("device.profile.description")
+                            or sk.get("description") or sk.get("name", ""))
+                    self.sinks.append((sk.get("name", ""), text))
+                cb()
+            capture(["pactl", "-f", "json", "list", "sinks"], got)
+        capture(["pactl", "get-default-sink"], got_default)
+
+    def icon_name(self):
+        if not self.ok:
+            return "audio-volume-muted-symbolic"
+        if self.muted or self.volume <= 0.001:
+            return "audio-volume-muted-symbolic"
+        if self.volume < 0.34:
+            return "audio-volume-low-symbolic"
+        if self.volume < 0.67:
+            return "audio-volume-medium-symbolic"
+        return "audio-volume-high-symbolic"
+
+
+class Brightness:
+    """The first backlight; written through logind, so no root or udev rule is needed."""
+
+    def __init__(self):
+        base = "/sys/class/backlight"
+        names = sorted(os.listdir(base)) if os.path.isdir(base) else []
+        self.name = names[0] if names else None
+        self.dir = os.path.join(base, self.name) if self.name else None
+        self.bus = system_bus() if self.name else None
+        self.pending = None
+        self.timer = 0
+        self.target, self.target_t = None, 0.0
+
+    @property
+    def ok(self):
+        return self.name is not None and self.bus is not None
+
+    def _read(self, f):
+        try:
+            with open(os.path.join(self.dir, f)) as fh:
+                return int(fh.read().strip())
+        except (OSError, ValueError):
+            return 0
+
+    def get(self):
+        mx = self._read("max_brightness")
+        return self._read("brightness") / mx if mx else 0.0
+
+    def current(self):
+        """The level just asked for (a key held down outruns sysfs), else the real one."""
+        if self.target is not None and time.monotonic() - self.target_t < 1.0:
+            return self.target
+        return self.get()
+
+    def set(self, frac):
+        mx = self._read("max_brightness")
+        if not mx:
+            return
+        self.target, self.target_t = max(0.01, min(1.0, frac)), time.monotonic()
+        self.pending = max(1, int(round(max(0.01, min(1.0, frac)) * mx)))
+        if not self.timer:  # at most ~30 writes a second while dragging
+            self.timer = GLib.timeout_add(33, self._flush)
+
+    def _flush(self):
+        self.timer = 0
+        if self.pending is None:
+            return False
+        v, self.pending = self.pending, None
+        self.bus.call("org.freedesktop.login1", "/org/freedesktop/login1/session/auto",
+                      "org.freedesktop.login1.Session", "SetBrightness",
+                      GLib.Variant("(ssu)", ("backlight", self.name, v)),
+                      None, Gio.DBusCallFlags.NONE, -1, None, None)
+        return False
+
+
+class Network:
+    """NetworkManager through nmcli, live with `nmcli monitor`."""
+
+    def __init__(self, on_change):
+        self.on_change = on_change
+        self.wifi_enabled = False
+        self.wifi_dev = None
+        self.ssid = None
+        self.signal = 0
+        self.wired = False
+        self.ok = shutil.which("nmcli") is not None
+        self.networks = []
+        self.saved = set()
+        if self.ok:
+            self.refresh()
+            stream_lines(["nmcli", "monitor"], lambda _l: self._deb())
+            GLib.timeout_add_seconds(30, lambda: self.refresh() or True)
+        self._deb = Debounce(250, self.refresh)
+
+    def refresh(self):
+        def got_radio(ok, out):
+            self.wifi_enabled = out.strip() == "enabled"
+            capture(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev"], got_dev)
+
+        def got_dev(ok, out):
+            self.wifi_dev, self.ssid, self.wired = None, None, False
+            for line in out.splitlines():
+                f = nm_split(line)
+                if len(f) < 4:
+                    continue
+                dev, typ, st, con = f[:4]
+                if typ == "wifi":
+                    self.wifi_dev = self.wifi_dev or dev
+                    if st == "connected":
+                        self.wifi_dev, self.ssid = dev, con
+                elif typ == "ethernet" and st == "connected":
+                    self.wired = True
+            if self.ssid:
+                capture(["nmcli", "-t", "-f", "ACTIVE,SIGNAL", "dev", "wifi", "list",
+                         "--rescan", "no"], got_sig)
+            else:
+                self.on_change()
+
+        def got_sig(ok, out):
+            for line in out.splitlines():
+                f = nm_split(line)
+                if len(f) >= 2 and f[0] == "yes":
+                    self.signal = int(f[1] or 0)
+            self.on_change()
+        capture(["nmcli", "radio", "wifi"], got_radio)
+
+    def scan(self, cb, rescan="auto"):
+        def got_saved(ok, out):
+            self.saved = {nm_split(l)[0] for l in out.splitlines()
+                          if len(nm_split(l)) > 1 and nm_split(l)[1] == "802-11-wireless"}
+            capture(["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list",
+                     "--rescan", rescan], got_list)
+
+        def got_list(ok, out):
+            best = {}
+            for line in out.splitlines():
+                f = nm_split(line)
+                if len(f) < 4 or not f[1]:
+                    continue
+                inuse, ssid, sig, sec = f[0] == "*", f[1], int(f[2] or 0), f[3]
+                cur = best.get(ssid)
+                if cur is None or sig > cur["signal"] or inuse:
+                    best[ssid] = {"ssid": ssid, "signal": sig, "secure": bool(sec.strip()),
+                                  "active": inuse or (cur and cur["active"])}
+            self.networks = sorted(best.values(), key=lambda n: (not n["active"], -n["signal"]))
+            cb()
+        capture(["nmcli", "-t", "-f", "NAME,TYPE", "con", "show"], got_saved)
+
+    def set_wifi(self, on):
+        run(["nmcli", "radio", "wifi", "on" if on else "off"])
+
+    def connect(self, net, password, cb):
+        if net["ssid"] in self.saved and password is None:
+            capture(["nmcli", "con", "up", "id", net["ssid"]], lambda ok, _o: cb(ok))
+        elif password is None:
+            capture(["nmcli", "dev", "wifi", "connect", net["ssid"]], lambda ok, _o: cb(ok))
+        else:  # the password goes in on stdin, never on a command line
+            capture(["nmcli", "--ask", "dev", "wifi", "connect", net["ssid"]],
+                    lambda ok, _o: cb(ok), stdin=password + "\n")
+
+    def disconnect(self):
+        if self.wifi_dev:
+            run(["nmcli", "dev", "disconnect", self.wifi_dev])
+
+    def icon_name(self):
+        if self.wired:
+            return "network-wired-symbolic"
+        if not self.wifi_enabled:
+            return "network-wireless-disabled-symbolic"
+        if not self.ssid:
+            return "network-wireless-offline-symbolic"
+        return signal_icon(self.signal)
+
+
+def signal_icon(sig):
+    for t, n in ((80, "excellent"), (55, "good"), (30, "ok"), (5, "weak")):
+        if sig >= t:
+            return f"network-wireless-signal-{n}-symbolic"
+    return "network-wireless-signal-none-symbolic"
+
+
+class Bluetooth:
+    """BlueZ over D-Bus: the first adapter and the paired devices."""
+
+    def __init__(self, on_change):
+        self.on_change = on_change
+        try:
+            self.mgr = Gio.DBusObjectManagerClient.new_for_bus_sync(
+                Gio.BusType.SYSTEM, Gio.DBusObjectManagerClientFlags.NONE, "org.bluez", "/",
+                None, None, None)
+        except GLib.Error:
+            self.mgr = None
+            return
+        for sig in ("object-added", "object-removed", "interface-added", "interface-removed",
+                    "interface-proxy-properties-changed"):
+            self.mgr.connect(sig, lambda *_: self.on_change())
+
+    def _ifaces(self, name):
+        if not self.mgr or self.mgr.get_name_owner() is None:
+            return []
+        out = []
+        for obj in self.mgr.get_objects():
+            i = obj.get_interface(name)
+            if i is not None:
+                out.append(i)
+        return out
+
+    @property
+    def adapter(self):
+        a = self._ifaces("org.bluez.Adapter1")
+        return a[0] if a else None
+
+    @property
+    def ok(self):
+        return self.adapter is not None
+
+    def powered(self):
+        return bool(prop(self.adapter, "Powered", False))
+
+    def set_powered(self, on):
+        if on:
+            capture(["rfkill", "unblock", "bluetooth"],
+                    lambda *_: set_prop(self.adapter, "Powered", GLib.Variant("b", True)))
+        else:
+            set_prop(self.adapter, "Powered", GLib.Variant("b", False))
+
+    def devices(self):
+        devs = [d for d in self._ifaces("org.bluez.Device1") if prop(d, "Paired", False)]
+        return sorted(devs, key=lambda d: (not prop(d, "Connected", False),
+                                           (prop(d, "Alias", "") or "").lower()))
+
+    def connected(self):
+        return [d for d in self.devices() if prop(d, "Connected", False)]
+
+    def toggle_device(self, d, cb):
+        method = "Disconnect" if prop(d, "Connected", False) else "Connect"
+
+        def done(p, res):
+            try:
+                p.call_finish(res)
+                cb(True)
+            except GLib.Error:
+                cb(False)
+        d.call(method, None, Gio.DBusCallFlags.NONE, 30000, None, done)
+
+
+class Power:
+    """Battery (UPower), power profiles, and logind's power actions."""
+
+    PROFILES = ["power-saver", "balanced", "performance"]
+    NAMES = {"power-saver": "Power Saver", "balanced": "Balanced", "performance": "Performance"}
+
+    def __init__(self, on_change):
+        bus = system_bus()
+        self.bus = bus
+        self.battery = proxy(bus, "org.freedesktop.UPower",
+                             "/org/freedesktop/UPower/devices/DisplayDevice",
+                             "org.freedesktop.UPower.Device", lambda *_: on_change())
+        self.profiles = (proxy(bus, "org.freedesktop.UPower.PowerProfiles",
+                               "/org/freedesktop/UPower/PowerProfiles",
+                               "org.freedesktop.UPower.PowerProfiles", lambda *_: on_change())
+                         or proxy(bus, "net.hadess.PowerProfiles", "/net/hadess/PowerProfiles",
+                                  "net.hadess.PowerProfiles", lambda *_: on_change()))
+
+    def has_battery(self):
+        return bool(prop(self.battery, "IsPresent", False))
+
+    def percent(self):
+        return int(round(prop(self.battery, "Percentage", 0) or 0))
+
+    def charging(self):
+        return prop(self.battery, "State", 0) in (1, 5)
+
+    def full(self):
+        return prop(self.battery, "State", 0) == 4
+
+    def battery_icon(self):
+        lvl = min(100, int(round(self.percent() / 10.0)) * 10)
+        if self.full():
+            return "battery-level-100-charged-symbolic"
+        return f"battery-level-{lvl}{'-charging' if self.charging() else ''}-symbolic"
+
+    def battery_text(self):
+        if self.full():
+            return "Fully charged"
+        secs = prop(self.battery, "TimeToFull" if self.charging() else "TimeToEmpty", 0) or 0
+        if not secs:
+            return "Charging" if self.charging() else ""
+        h, m = secs // 3600, (secs % 3600) // 60
+        t = f"{h} h {m} min" if h else f"{m} min"
+        return f"{t} until full" if self.charging() else f"{t} left"
+
+    def profile(self):
+        return prop(self.profiles, "ActiveProfile", None)
+
+    def available_profiles(self):
+        ps = prop(self.profiles, "Profiles", []) or []
+        names = [p.get("Profile") for p in ps if isinstance(p, dict)]
+        return [p for p in self.PROFILES if p in names] or self.PROFILES
+
+    def set_profile(self, name):
+        set_prop(self.profiles, "ActiveProfile", GLib.Variant("s", name))
+
+    def logind(self, method):
+        if self.bus:
+            self.bus.call("org.freedesktop.login1", "/org/freedesktop/login1",
+                          "org.freedesktop.login1.Manager", method, GLib.Variant("(b)", (True,)),
+                          None, Gio.DBusCallFlags.NONE, -1, None, None)
+
+
+class DarkStyle:
+    """GNOME's colour-scheme setting, which GTK, libadwaita and portal-aware apps follow."""
+
+    def __init__(self, on_change):
+        src = Gio.SettingsSchemaSource.get_default()
+        schema = src.lookup("org.gnome.desktop.interface", True) if src else None
+        self.settings = Gio.Settings.new("org.gnome.desktop.interface") \
+            if schema and schema.has_key("color-scheme") else None
+        if self.settings:
+            self.settings.connect("changed::color-scheme", lambda *_: on_change())
+
+    @property
+    def ok(self):
+        return self.settings is not None
+
+    def active(self):
+        return bool(self.settings) and self.settings.get_string("color-scheme") == "prefer-dark"
+
+    def set(self, on):
+        if self.settings:
+            self.settings.set_string("color-scheme", "prefer-dark" if on else "default")
+
+
+class Airplane:
+    """Every radio off (rfkill), like GNOME's Airplane Mode."""
+
+    BASE = "/sys/class/rfkill"
+
+    def devices(self):
+        try:
+            return [os.path.join(self.BASE, d) for d in os.listdir(self.BASE)]
+        except OSError:
+            return []
+
+    @property
+    def ok(self):
+        return bool(self.devices()) and shutil.which("rfkill") is not None
+
+    def active(self):
+        devs = self.devices()
+        if not devs:
+            return False
+        for d in devs:
+            try:
+                with open(os.path.join(d, "soft")) as f:
+                    if f.read().strip() != "1":
+                        return False
+            except OSError:
+                return False
+        return True
+
+    def set(self, on, done):
+        capture(["rfkill", "block" if on else "unblock", "all"], lambda *_: done())
+
+
+def keyboard_layouts():
+    """The layouts driftwm is configured with (one entry = no indicator needed)."""
+    path = os.environ.get("DRIFTWM_CONFIG") or os.path.join(GLib.get_user_config_dir(), "driftwm",
+                                                            "config.toml")
+    try:
+        with open(path, "rb") as f:
+            kb = tomllib.load(f).get("input", {}).get("keyboard", {})
+    except (OSError, ValueError):
+        return []
+    lay = kb.get("layout") or ""
+    return [x.strip() for x in str(lay).split(",") if x.strip()]
+
+
+LOCKERS = (["swaylock", "-f", "-c", "101012"], ["gtklock", "-d"], ["hyprlock"])
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def session_tool(name):
+    """A session/ helper: installed on PATH, or next to the repo's bar."""
+    found = shutil.which(name)
+    if found:
+        return found
+    local = os.path.join(HERE, "..", "session", name)
+    return local if os.access(local, os.X_OK) else None
+
+
+def locker():
+    if shutil.which("swaylock") and session_tool("pancake-lock"):
+        return [session_tool("pancake-lock")]
+    for argv in LOCKERS:
+        if shutil.which(argv[0]):
+            return argv
+    return None
+
+
+def open_settings(panel=None):
+    """GNOME Settings, which only starts when it thinks it is in GNOME."""
+    if shutil.which("gnome-control-center"):
+        run(["gnome-control-center"] + ([panel] if panel else []),
+            env={"XDG_CURRENT_DESKTOP": "GNOME"})
+    elif panel == "wifi" and shutil.which("nm-connection-editor"):
+        run(["nm-connection-editor"])
+
+
+
+class NightLight:
+    """Warm screen colours through wlsunset (wlr-gamma-control), on until turned off.
+
+    wlsunset is told day 4001 K, night 4000 K, so whatever the time it stays warm.
+    The choice survives logins ($XDG_STATE_HOME/pancake/night-light).
+    """
+
+    TEMP = 4000
+
+    def __init__(self, on_change):
+        self.on_change = on_change
+        self.proc = None
+        self.ok = shutil.which("wlsunset") is not None
+        self.state = os.path.join(GLib.get_user_state_dir(), "pancake", "night-light")
+        if self.ok and os.path.exists(self.state):
+            # a wlsunset left by a bar that was restarted would hold the gamma
+            capture(["pkill", "-u", str(os.getuid()), "-x", "wlsunset"], lambda *_: self.set(True))
+
+    def active(self):
+        return self.proc is not None
+
+    def set(self, on):
+        if on and self.proc is None and self.ok:
+            try:
+                self.proc = Gio.Subprocess.new(
+                    ["wlsunset", "-t", str(self.TEMP), "-T", str(self.TEMP + 1),
+                     "-S", "06:00", "-s", "18:00"],
+                    Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE)
+            except GLib.Error as e:
+                log(f"wlsunset: {e.message}")
+                return
+            self.proc.wait_async(None, self._exited)
+            os.makedirs(os.path.dirname(self.state), exist_ok=True)
+            open(self.state, "w").close()
+        elif not on and self.proc is not None:
+            proc, self.proc = self.proc, None
+            proc.send_signal(15)
+            try:
+                os.remove(self.state)
+            except OSError:
+                pass
+        self.on_change()
+
+    def _exited(self, proc, _res):
+        if proc is self.proc:
+            self.proc = None
+            self.on_change()
+
+
+class Media:
+    """MPRIS media players: what is playing, and play/pause/next/previous."""
+
+    PREFIX = "org.mpris.MediaPlayer2."
+
+    def __init__(self, on_change):
+        self.on_change = on_change
+        self.players = {}  # bus name -> (player proxy, identity)
+        self.order = []
+        try:
+            self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        except GLib.Error:
+            self.bus = None
+            return
+        self.bus.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+                                  "/org/freedesktop/DBus", None, Gio.DBusSignalFlags.NONE,
+                                  self.on_owner)
+        self.bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                      "ListNames", None, None, Gio.DBusCallFlags.NONE, -1, None, self.on_names)
+
+    def on_names(self, bus, res):
+        try:
+            (names,) = bus.call_finish(res).unpack()
+        except GLib.Error:
+            return
+        for n in names:
+            if n.startswith(self.PREFIX):
+                self.add(n)
+
+    def on_owner(self, conn, sender, path, iface, sig, params):
+        name, old, new = params.unpack()
+        if not name.startswith(self.PREFIX):
+            return
+        if new:
+            self.add(name)
+        else:
+            self.players.pop(name, None)
+            if name in self.order:
+                self.order.remove(name)
+            self.on_change()
+
+    def add(self, name):
+        def made(_src, res):
+            try:
+                pl = Gio.DBusProxy.new_finish(res)
+            except GLib.Error:
+                return
+            pl.connect("g-properties-changed", lambda *_: self.touch(name))
+            ident = name[len(self.PREFIX):].split(".")[0].capitalize()
+            self.players[name] = (pl, ident)
+            self.order.append(name)
+            self.on_change()
+
+            def got_ident(bus, r):
+                try:
+                    (v,) = bus.call_finish(r).unpack()
+                    self.players[name] = (pl, v)
+                    self.on_change()
+                except (GLib.Error, KeyError):
+                    pass
+            self.bus.call(name, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "Get",
+                          GLib.Variant("(ss)", ("org.mpris.MediaPlayer2", "Identity")), None,
+                          Gio.DBusCallFlags.NONE, 2000, None, got_ident)
+        Gio.DBusProxy.new(self.bus, Gio.DBusProxyFlags.NONE, None, name, "/org/mpris/MediaPlayer2",
+                          "org.mpris.MediaPlayer2.Player", None, made)
+
+    def touch(self, name):
+        if name in self.order and prop(self.players[name][0], "PlaybackStatus") == "Playing":
+            self.order.remove(name)
+            self.order.append(name)
+        self.on_change()
+
+    def current(self):
+        """The player to show: the latest playing one, else the latest paused one."""
+        for want in ("Playing", "Paused"):
+            for name in reversed(self.order):
+                pl, ident = self.players[name]
+                if prop(pl, "PlaybackStatus") == want and prop(pl, "Metadata"):
+                    return pl, ident
+        return None
+
+    @staticmethod
+    def info(pl):
+        md = prop(pl, "Metadata", {}) or {}
+        artist = md.get("xesam:artist") or []
+        if isinstance(artist, str):
+            artist = [artist]
+        return {"title": md.get("xesam:title") or "", "artist": ", ".join(artist),
+                "art": md.get("mpris:artUrl") or "",
+                "playing": prop(pl, "PlaybackStatus") == "Playing",
+                "can_next": prop(pl, "CanGoNext", True), "can_prev": prop(pl, "CanGoPrevious", True)}
+
+    @staticmethod
+    def command(pl, method):
+        pl.call(method, None, Gio.DBusCallFlags.NONE, -1, None, None)
+
+
+class MediaCard(Gtk.Box):
+    """GNOME-style "now playing" card for the clock popover."""
+
+    def __init__(self, media):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self.media = media
+        self.player = None
+        self.add_css_class("media")
+        self.art = Gtk.Picture()
+        self.art.add_css_class("art")
+        self.art.set_size_request(48, 48)
+        self.art.set_content_fit(Gtk.ContentFit.COVER)
+        self.art.set_valign(Gtk.Align.CENTER)
+        self.app = label("", "app", xalign=0, ellipsize=True)
+        self.title = label("", "title", xalign=0, ellipsize=True)
+        self.artist = label("", "artist", xalign=0, ellipsize=True)
+        text = vbox(0, self.app, self.title, self.artist)
+        text.set_hexpand(True)
+        text.set_valign(Gtk.Align.CENTER)
+        self.prev, self.play, self.next = Gtk.Button(), Gtk.Button(), Gtk.Button()
+        self.prev.set_child(icon("media-skip-backward-symbolic"))
+        self.next.set_child(icon("media-skip-forward-symbolic"))
+        self.play_icon = icon("media-playback-start-symbolic")
+        self.play.set_child(self.play_icon)
+        for b, m in ((self.prev, "Previous"), (self.play, "PlayPause"), (self.next, "Next")):
+            b.set_valign(Gtk.Align.CENTER)
+            b.connect("clicked", lambda _b, m=m: self.player and Media.command(self.player, m))
+        for w in (self.art, text, self.prev, self.play, self.next):
+            self.append(w)
+        self.refresh()
+
+    def refresh(self):
+        cur = self.media.current()
+        self.set_visible(cur is not None)
+        if not cur:
+            self.player = None
+            return
+        self.player, ident = cur
+        i = Media.info(self.player)
+        self.app.set_text(ident)
+        self.title.set_text(i["title"] or "Unknown")
+        self.artist.set_text(i["artist"])
+        self.artist.set_visible(bool(i["artist"]))
+        self.play_icon.set_from_icon_name("media-playback-pause-symbolic" if i["playing"]
+                                          else "media-playback-start-symbolic")
+        self.prev.set_sensitive(bool(i["can_prev"]))
+        self.next.set_sensitive(bool(i["can_next"]))
+        art = i["art"]
+        if art.startswith("file://"):
+            self.art.set_file(Gio.File.new_for_uri(art))
+        else:
+            self.art.set_paintable(None)
+
+
+# OSD distance from the screen bottom: just clear of the dock (~77 px tall),
+# or near the edge while a tiled shot hides the dock
+OSD_OVER_DOCK = 86
+OSD_NO_DOCK = 40
+DOCK_HIDDEN = ("preview", "full", "locked")
+
+
+class OSD:
+    """The volume / brightness / microphone pop-up over the dock (no input)."""
+
+    def __init__(self, app):
+        self.app = app
+        w = Gtk.Window()
+        app.add_window(w)
+        w.add_css_class("pancake-osd")
+        LayerShell.init_for_window(w)
+        LayerShell.set_namespace(w, "pancake-osd")
+        LayerShell.set_layer(w, LayerShell.Layer.OVERLAY)
+        LayerShell.set_anchor(w, LayerShell.Edge.BOTTOM, True)
+        LayerShell.set_margin(w, LayerShell.Edge.BOTTOM, OSD_OVER_DOCK)
+        # -1: measure the margin from the screen edge (0 would stack it on top
+        # of the dock's exclusive zone, even while the dock is hidden)
+        LayerShell.set_exclusive_zone(w, -1)
+        LayerShell.set_keyboard_mode(w, LayerShell.KeyboardMode.NONE)
+        self.img = icon("audio-volume-high-symbolic", 20)
+        self.level = Gtk.LevelBar()
+        for off in ("low", "high", "full"):
+            self.level.remove_offset_value(off)
+        self.level.set_hexpand(True)
+        self.level.set_valign(Gtk.Align.CENTER)
+        self.pct = label("", "pct", xalign=1)
+        w.set_child(hbox(14, self.img, self.level, self.pct, css="osd"))
+        w.connect("map", lambda *_: w.get_surface().set_input_region(cairo.Region()))
+        self.win = w
+        self.hide_id = 0
+
+    def show(self, icon_name, value, text=None):
+        vf = (getattr(self.app, "state", None) or {}).get("viewfinder")
+        LayerShell.set_margin(self.win, LayerShell.Edge.BOTTOM,
+                              OSD_NO_DOCK if vf in DOCK_HIDDEN else OSD_OVER_DOCK)
+        self.img.set_from_icon_name(icon_name)
+        value = max(0.0, min(1.0, value))
+        self.level.set_value(value)
+        self.pct.set_text(text if text is not None else f"{round(value * 100)}%")
+        self.win.set_visible(True)
+        if self.hide_id:
+            GLib.source_remove(self.hide_id)
+        self.hide_id = GLib.timeout_add(1500, self._hide)
+
+    def _hide(self):
+        self.hide_id = 0
+        self.win.set_visible(False)
+        return False
+
+
+def graphical_session_id():
+    """The logind session this desktop runs in (the bar may run outside it, as a
+    systemd user service child, where XDG_SESSION_ID is unset)."""
+    sid = os.environ.get("XDG_SESSION_ID")
+    if sid:
+        return sid
+    bus = system_bus()
+    if bus is None:
+        return None
+    try:
+        (upath,) = bus.call_sync("org.freedesktop.login1", "/org/freedesktop/login1",
+                                 "org.freedesktop.login1.Manager", "GetUser",
+                                 GLib.Variant("(u)", (os.getuid(),)), None,
+                                 Gio.DBusCallFlags.NONE, 2000, None).unpack()
+        (disp,) = bus.call_sync("org.freedesktop.login1", upath, "org.freedesktop.DBus.Properties",
+                                "Get", GLib.Variant("(ss)", ("org.freedesktop.login1.User", "Display")),
+                                None, Gio.DBusCallFlags.NONE, 2000, None).unpack()
+        return disp[0] or None
+    except GLib.Error:
+        return None
+
+
+AGENT_XML = """
+<node><interface name="org.freedesktop.PolicyKit1.AuthenticationAgent">
+  <method name="BeginAuthentication">
+    <arg type="s" name="action_id" direction="in"/><arg type="s" name="message" direction="in"/>
+    <arg type="s" name="icon_name" direction="in"/><arg type="a{ss}" name="details" direction="in"/>
+    <arg type="s" name="cookie" direction="in"/><arg type="a(sa{sv})" name="identities" direction="in"/>
+  </method>
+  <method name="CancelAuthentication"><arg type="s" name="cookie" direction="in"/></method>
+</interface></node>"""
+AGENT_PATH = "/org/pancake/PolicyKit1/AuthenticationAgent"
+
+
+class PolkitPrompt:
+    """Pancake's polkit authentication agent: the password prompt for admin actions.
+
+    It speaks polkit's agent D-Bus interface itself (a Python PolkitAgent.Listener
+    can't be used: PyGObject drops the async vfunc's user_data and the library
+    then crashes) and uses PolkitAgent.Session, which is plain signals, to run
+    the setuid helper. PAM decides how: password, fingerprint, or face.
+    """
+
+    def __init__(self, app):
+        self.app = app
+        self.win = None
+        self.task = None  # the pending BeginAuthentication invocation
+        self.session = None
+        if PolkitAgent is None:
+            log("no PolkitAgent typelib: admin password prompts won't appear")
+            return
+        sid = graphical_session_id()
+        bus = system_bus()
+        if not sid or bus is None:
+            log("no logind session found: no polkit agent")
+            return
+        node = Gio.DBusNodeInfo.new_for_xml(AGENT_XML)
+        bus.register_object(AGENT_PATH, node.interfaces[0], self.on_call, None, None)
+        subject = ("unix-session", {"session-id": GLib.Variant("s", sid)})
+        locale = os.environ.get("LC_ALL") or os.environ.get("LANG") or "C"
+
+        def registered(b, res):
+            try:
+                b.call_finish(res)
+            except GLib.Error as e:
+                log(f"polkit agent not registered ({e.message}); is another agent running?")
+        bus.call("org.freedesktop.PolicyKit1", "/org/freedesktop/PolicyKit1/Authority",
+                 "org.freedesktop.PolicyKit1.Authority", "RegisterAuthenticationAgent",
+                 GLib.Variant("((sa{sv})ss)", (subject, locale, AGENT_PATH)),
+                 None, Gio.DBusCallFlags.NONE, -1, None, registered)
+
+    def on_call(self, conn, sender, path, iface, method, params, inv):
+        if method == "CancelAuthentication":
+            (cookie,) = params.unpack()
+            inv.return_value(None)
+            if self.task is not None and cookie == self.cookie:
+                self.finish(False)
+            return
+        action_id, message, icon_name, details, cookie, identities = params.unpack()
+        if self.task is not None:  # one at a time
+            inv.return_dbus_error("org.freedesktop.PolicyKit1.Error.Failed", "Busy")
+            return
+        idents = []
+        for kind, d in identities:
+            if kind == "unix-user" and "uid" in d:
+                idents.append(Polkit.UnixUser.new(int(d["uid"])))
+            elif kind == "unix-group" and "gid" in d:
+                idents.append(Polkit.UnixGroup.new(int(d["gid"])))
+        idents = [i for i in idents if isinstance(i, Polkit.UnixUser)] or idents
+        if not idents:
+            inv.return_dbus_error("org.freedesktop.PolicyKit1.Error.Failed", "No identity")
+            return
+        self.task, self.cookie, self.identities = inv, cookie, idents
+        self.fails = 0
+        self.build(message)
+        self.start_session()
+
+    def identity_name(self, ident):
+        try:
+            if isinstance(ident, Polkit.UnixUser):
+                pw = pwd.getpwuid(ident.get_uid())
+                full = (pw.pw_gecos or "").split(",")[0]
+                return f"{full} ({pw.pw_name})" if full else pw.pw_name
+        except KeyError:
+            pass
+        return ident.to_string()
+
+    def default_identity(self):
+        for i, ident in enumerate(self.identities):
+            if isinstance(ident, Polkit.UnixUser) and ident.get_uid() == os.getuid():
+                return i
+        return 0
+
+    def build(self, message):
+        w = Gtk.Window()
+        self.app.add_window(w)
+        w.add_css_class("pancake-auth")
+        LayerShell.init_for_window(w)
+        LayerShell.set_namespace(w, "pancake-auth")
+        LayerShell.set_layer(w, LayerShell.Layer.OVERLAY)
+        for e in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+            LayerShell.set_anchor(w, e, True)
+        LayerShell.set_exclusive_zone(w, -1)
+        LayerShell.set_keyboard_mode(w, LayerShell.KeyboardMode.EXCLUSIVE)
+
+        title = label("Authentication Required", "title", xalign=0)
+        msg = label(message, "message", xalign=0, wrap=True)
+        msg.set_max_width_chars(48)
+        card = vbox(12, hbox(12, icon("dialog-password-symbolic", 32), title), msg, css="auth")
+        self.who = None
+        if len(self.identities) > 1:
+            names = Gtk.StringList.new([self.identity_name(i) for i in self.identities])
+            self.who = Gtk.DropDown.new(names, None)
+            self.who.set_selected(self.default_identity())
+            self.who.connect("notify::selected", lambda *_: self.start_session())
+            card.append(self.who)
+        else:
+            card.append(label(f"as {self.identity_name(self.identities[0])}", "message", xalign=0))
+        self.entry = Gtk.PasswordEntry()
+        self.entry.set_show_peek_icon(True)
+        self.entry.props.placeholder_text = "Password"
+        self.entry.connect("activate", lambda *_: self.respond())
+        self.error = label("", "error", xalign=0, wrap=True)
+        self.error.set_visible(False)
+        cancel = Gtk.Button(label="Cancel")
+        cancel.connect("clicked", lambda *_: self.finish(False))
+        self.ok_btn = Gtk.Button(label="Authenticate")
+        self.ok_btn.add_css_class("suggested")
+        self.ok_btn.connect("clicked", lambda *_: self.respond())
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        card.append(self.entry)
+        card.append(self.error)
+        card.append(hbox(8, spacer, cancel, self.ok_btn))
+        card.set_halign(Gtk.Align.CENTER)
+        card.set_valign(Gtk.Align.CENTER)
+        dim = Gtk.Box()
+        dim.add_css_class("authdim")
+        dim.set_hexpand(True)
+        dim.set_vexpand(True)
+        overlay = Gtk.Overlay()
+        overlay.set_child(dim)
+        overlay.add_overlay(card)
+        key = Gtk.EventControllerKey()
+        key.connect("key-pressed", lambda _c, kv, *_: (self.finish(False), True)[1]
+                    if kv == Gdk.KEY_Escape else False)
+        w.add_controller(key)
+        w.set_child(overlay)
+        self.win = w
+        w.present()
+        self.entry.grab_focus()
+
+    def start_session(self):
+        if self.session:
+            s, self.session = self.session, None
+            s.cancel()
+        i = self.who.get_selected() if self.who else 0
+        self.session = PolkitAgent.Session.new(self.identities[i], self.cookie)
+        sess = self.session
+        sess.connect("request", lambda _s, prompt, echo: self.on_request(sess, prompt, echo))
+        sess.connect("show-error", lambda _s, text: (log(f"polkit: {text}"), self.show_error(text)))
+        sess.connect("show-info", lambda _s, text: self.show_info(text))
+        sess.connect("completed", lambda _s, gained: self.on_completed(sess, gained))
+        self.entry.set_sensitive(False)
+        self.ok_btn.set_sensitive(False)
+        sess.initiate()
+
+    def on_request(self, sess, prompt, echo):
+        if sess is not self.session:
+            return
+        p = prompt.strip().rstrip(":")
+        self.entry.props.placeholder_text = p if p and p.lower() != "password" else "Password"
+        self.entry.set_sensitive(True)
+        self.ok_btn.set_sensitive(True)
+        self.entry.grab_focus()
+
+    def show_info(self, text):
+        self.error.remove_css_class("error")
+        self.error.add_css_class("message")
+        self.error.set_text(text)
+        self.error.set_visible(bool(text))
+
+    def show_error(self, text):
+        self.error.remove_css_class("message")
+        self.error.add_css_class("error")
+        self.error.set_text(text)
+        self.error.set_visible(bool(text))
+
+    def respond(self):
+        if self.session and self.entry.get_sensitive():
+            pw = self.entry.get_text()
+            self.entry.set_text("")
+            self.entry.set_sensitive(False)
+            self.ok_btn.set_sensitive(False)
+            self.session.response(pw)
+
+    def on_completed(self, sess, gained):
+        if sess is not self.session:
+            return
+        # A finished session must not be cancelled (libpolkit-agent crashes),
+        # and nothing new may start inside its own signal: let go, then act.
+        self.session = None
+        if gained:
+            GLib.idle_add(self.finish, True)
+        else:
+            self.fails = getattr(self, "fails", 0) + 1
+            if self.fails >= 3:  # the helper keeps failing: don't loop
+                GLib.idle_add(self.finish, False)
+                return
+            self.show_error("Sorry, that didn't work. Please try again.")
+            GLib.idle_add(lambda: self.task is not None and self.start_session() and False)
+
+    def finish(self, gained):
+        if self.task is None:
+            return False
+        task, self.task = self.task, None
+        if self.session:
+            s, self.session = self.session, None
+            if not gained:
+                s.cancel()
+        if gained:
+            task.return_value(None)
+        else:
+            task.return_dbus_error("org.freedesktop.PolicyKit1.Error.Cancelled",
+                                   "Authentication was cancelled")
+        if self.win:
+            self.win.destroy()
+            self.win = None
+        return False
+
+
+class Drives:
+    """Mount USB sticks and SD cards when they're plugged in, and say so."""
+
+    def __init__(self, app):
+        self.app = app
+        self.mon = Gio.VolumeMonitor.get()
+        self.mon.connect("volume-added", self.on_volume)
+
+    def on_volume(self, mon, vol):
+        if not (vol.should_automount() and vol.can_mount()):
+            return
+        op = Gtk.MountOperation.new(None)
+
+        def done(v, res):
+            try:
+                v.mount_finish(res)
+            except GLib.Error as e:
+                self.app.notify("drive", f"Couldn't open {v.get_name()}", e.message, "drive-removable-media-symbolic")
+                return
+            m = v.get_mount()
+            if m:
+                uri = m.get_root().get_uri()
+                self.app.notify(f"drive-{uri}", f"{v.get_name()} connected",
+                                "It's ready to use.", "drive-removable-media-symbolic",
+                                buttons=[("Open", "app.open-uri", uri), ("Eject", "app.eject", uri)])
+        vol.mount(Gio.MountMountFlags.NONE, op, None, done)
+
+    def eject(self, uri):
+        for m in self.mon.get_mounts():
+            if m.get_root().get_uri() != uri:
+                continue
+            op = Gtk.MountOperation.new(None)
+
+            def done(mm, res, name=m.get_name()):
+                try:
+                    (mm.eject_with_operation_finish if mm.can_eject() else mm.unmount_with_operation_finish)(res)
+                    self.app.notify(f"drive-{uri}", f"{name} can be removed", "", "media-eject-symbolic")
+                except GLib.Error as e:
+                    self.app.notify(f"drive-{uri}", f"Couldn't eject {name}", e.message, "dialog-warning-symbolic")
+            if m.can_eject():
+                m.eject_with_operation(Gio.MountUnmountFlags.NONE, op, None, done)
+            else:
+                m.unmount_with_operation(Gio.MountUnmountFlags.NONE, op, None, done)
+
+
+# ---------------------------------------------------------------- right: quick settings
+
+class Tile(Gtk.Box):
+    """A GNOME-style quick toggle: icon + title + subtitle, optional "more" arrow."""
+
+    def __init__(self, icon_name, title, on_toggle, on_more=None):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL)
+        self.add_css_class("tile")
+        self.set_hexpand(True)
+        self.img = icon(icon_name, 18)
+        self.title = label(title, "title", xalign=0, ellipsize=True)
+        self.sub = label("", "sub", xalign=0, ellipsize=True)
+        text = vbox(0, self.title, self.sub)
+        text.set_valign(Gtk.Align.CENTER)
+        main = Gtk.Button()
+        main.set_child(hbox(10, self.img, text))
+        main.set_hexpand(True)
+        main.connect("clicked", lambda *_: on_toggle())
+        self.append(main)
+        if on_more:
+            more = Gtk.Button()
+            more.add_css_class("more")
+            more.set_child(icon("go-next-symbolic", 14))
+            more.connect("clicked", lambda *_: on_more())
+            self.append(more)
+
+    def set(self, on, sub, icon_name=None):
+        if on:
+            self.add_css_class("on")
+        else:
+            self.remove_css_class("on")
+        self.sub.set_text(sub or "")
+        self.sub.set_visible(bool(sub))
+        if icon_name:
+            self.img.set_from_icon_name(icon_name)
+
+
+class Slider(Gtk.Box):
+    def __init__(self, icon_name, on_value, on_icon=None, on_more=None):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self.add_css_class("slider")
+        self.btn = Gtk.Button()
+        self.img = icon(icon_name, 16)
+        self.btn.set_child(self.img)
+        if on_icon:
+            self.btn.connect("clicked", lambda *_: on_icon())
+        else:
+            self.btn.set_can_target(False)
+        self.scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 1, 0.01)
+        self.scale.set_draw_value(False)
+        self.scale.set_hexpand(True)
+        self.quiet = False
+        self.scale.connect("value-changed", lambda s: None if self.quiet else on_value(s.get_value()))
+        self.append(self.btn)
+        self.append(self.scale)
+        if on_more:
+            more = Gtk.Button()
+            more.set_child(icon("go-next-symbolic", 14))
+            more.connect("clicked", lambda *_: on_more())
+            self.append(more)
+
+    def set(self, v, icon_name=None):
+        if icon_name:
+            self.img.set_from_icon_name(icon_name)
+        # Don't fight the user's drag.
+        if self.scale.get_state_flags() & Gtk.StateFlags.ACTIVE:
+            return
+        self.quiet = True
+        self.scale.set_value(v)
+        self.quiet = False
+
+
+class Stepper(Gtk.Box):
+    def __init__(self, title, on_down, on_up, on_reset, tip):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.add_css_class("stepper")
+        t = label(title, xalign=0)
+        t.set_hexpand(True)
+        down, up = Gtk.Button(), Gtk.Button()
+        down.set_child(icon("list-remove-symbolic", 14))
+        up.set_child(icon("list-add-symbolic", 14))
+        down.connect("clicked", lambda *_: on_down())
+        up.connect("clicked", lambda *_: on_up())
+        self.value = Gtk.Button(label="")
+        self.value.add_css_class("value")
+        self.value.set_tooltip_text("Reset")
+        self.value.connect("clicked", lambda *_: on_reset())
+        self.set_tooltip_text(tip)
+        for w in (t, down, self.value, up):
+            self.append(w)
+
+
+class QuickSettings(Gtk.Button):
+    """The status icons on the bar, and the quick settings popover behind them."""
+
+    def __init__(self, bar):
+        super().__init__()
+        self.bar = bar
+        self.add_css_class("status")
+        self.add_css_class("pill")
+        self.state = {}
+        self.confirming = None
+        self.warned = set()
+
+        self.i_rec = icon("audio-input-microphone-symbolic")
+        self.i_rec.add_css_class("privacy")
+        self.i_air = icon("airplane-mode-symbolic")
+        self.i_net = icon("network-wireless-offline-symbolic")
+        self.i_bt = icon("bluetooth-active-symbolic")
+        self.i_vol = icon("audio-volume-muted-symbolic")
+        self.i_bat = icon("battery-level-100-symbolic")
+        self.l_bat = label("")
+        self.set_child(hbox(0, self.i_rec, self.i_air, self.i_net, self.i_bt, self.i_vol,
+                            self.i_bat, self.l_bat))
+        scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL
+                                               | Gtk.EventControllerScrollFlags.DISCRETE)
+        scroll.connect("scroll", self.on_scroll)
+        self.add_controller(scroll)
+
+        self.audio = Audio(self.update)
+        self.light = Brightness()
+        self.net = Network(self.update)
+        self.bt = Bluetooth(self.update)
+        self.power = Power(self.update)
+        self.night = NightLight(self.update)
+        self.dark = DarkStyle(self.update)
+        self.airplane = Airplane()
+        self.lock_cmd = locker()
+        self.shot_cmd = session_tool("pancake-screenshot") if shutil.which("grim") else None
+        self.warned = set()
+
+        self.pop = Popover(bar, self, "qs-pop")
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+        self.stack.set_transition_duration(150)
+        self.stack.set_vhomogeneous(False)
+        self.stack.set_interpolate_size(True)
+        self.stack.add_css_class("qs")
+        self.stack.add_named(self.build_main(), "main")
+        self.wifi_page, self.wifi_list = self.subpage("Wi-Fi", "network-wireless-symbolic",
+                                                      "Wi-Fi Settings", lambda: open_settings("wifi"))
+        self.bt_page, self.bt_list = self.subpage("Bluetooth", "bluetooth-active-symbolic",
+                                                  "Bluetooth Settings", lambda: open_settings("bluetooth"))
+        self.audio_page, self.audio_list = self.subpage("Sound Output", "audio-speakers-symbolic",
+                                                        "Sound Settings", lambda: open_settings("sound"))
+        self.power_page, self.power_list = self.subpage("Power Off", "system-shutdown-symbolic")
+        for name, page in (("wifi", self.wifi_page), ("bt", self.bt_page),
+                           ("audio", self.audio_page), ("power", self.power_page)):
+            self.stack.add_named(page, name)
+        self.pop.set_child(self.stack)
+        self.pop.connect("show", lambda *_: self.on_open())
+        self.pop.connect("closed", lambda *_: self.stack.set_visible_child_name("main"))
+        self.connect("clicked", lambda *_: self.pop.popup())
+        GLib.timeout_add_seconds(2, self.poll_brightness)
+        self.update()
+
+    # ----- layout
+    def build_main(self):
+        # top row: battery · settings, lock, power
+        self.top_bat_icon = icon("battery-level-100-symbolic")
+        self.top_bat = label("", "battery", xalign=0)
+        self.top_bat_sub = label("", "hint", xalign=0)
+        bat = hbox(6, self.top_bat_icon, vbox(0, self.top_bat, self.top_bat_sub))
+        bat.set_hexpand(True)
+        top = hbox(8, bat, css="top")
+
+        def roundbtn(icon_name, tip, cb):
+            b = Gtk.Button()
+            b.set_child(icon(icon_name, 16))
+            b.set_tooltip_text(tip)
+            b.set_valign(Gtk.Align.CENTER)
+            b.connect("clicked", lambda *_: cb())
+            top.append(b)
+            return b
+        if self.shot_cmd:
+            roundbtn("camera-photo-symbolic", "Screenshot of an area (Shift+Print)\nPrint: whole screen · Alt+Print: window",
+                     lambda: (self.pop.popdown(),
+                              GLib.timeout_add(250, lambda: run([self.shot_cmd, "region"]) and False)))
+        roundbtn("emblem-system-symbolic", "Settings", lambda: (self.pop.popdown(), open_settings()))
+        if self.lock_cmd:
+            roundbtn("system-lock-screen-symbolic", "Lock", lambda: (self.pop.popdown(), run(self.lock_cmd)))
+        roundbtn("system-shutdown-symbolic", "Power Off / Log Out", lambda: self.show_page("power"))
+
+        self.s_vol = Slider("audio-volume-high-symbolic", self.audio.set_volume,
+                            self.audio.toggle_mute, lambda: self.show_page("audio"))
+        self.s_mic = Slider("audio-input-microphone-symbolic", self.audio.set_mic, self.audio.toggle_mic)
+        self.s_light = Slider("display-brightness-symbolic", self.light.set)
+        self.s_light.set_visible(self.light.ok)
+
+        self.t_wifi = Tile("network-wireless-symbolic", "Wi-Fi",
+                           lambda: self.net.set_wifi(not self.net.wifi_enabled),
+                           lambda: self.show_page("wifi"))
+        self.t_bt = Tile("bluetooth-active-symbolic", "Bluetooth",
+                         lambda: self.bt.set_powered(not self.bt.powered()),
+                         lambda: self.show_page("bt"))
+        self.t_power = Tile("power-profile-balanced-symbolic", "Power Mode", self.next_profile)
+        self.t_dnd = Tile("notifications-disabled-symbolic", "Do Not Disturb", self.toggle_dnd)
+        self.t_night = Tile("night-light-symbolic", "Night Light",
+                            lambda: self.night.set(not self.night.active()))
+        self.t_dark = Tile("weather-clear-night-symbolic", "Dark Style",
+                           lambda: self.dark.set(not self.dark.active()))
+        self.t_air = Tile("airplane-mode-symbolic", "Airplane Mode",
+                          lambda: self.airplane.set(not self.airplane.active(),
+                                                    lambda: (self.net.refresh(), self.update())))
+        grid = Gtk.Grid(column_spacing=8, row_spacing=8, column_homogeneous=True)
+        self.tiles_grid = grid
+
+        self.st_scale = Stepper("Display scale", lambda: self.wm("output-scale down"),
+                                lambda: self.wm("output-scale up"), lambda: self.wm("output-scale reset"),
+                                "Size of everything on this screen (remembered per monitor)")
+        self.st_vf = Stepper("Viewfinder zoom", lambda: self.wm("viewfinder-zoom down"),
+                             lambda: self.wm("viewfinder-zoom up"), lambda: self.wm("viewfinder-zoom reset"),
+                             "How far the viewfinder zooms out")
+        pancake = vbox(2, label("Pancake", "section", xalign=0), self.st_scale, self.st_vf)
+
+        main = vbox(10, top, vbox(0, self.s_vol, self.s_mic, self.s_light), grid, pancake)
+        return main
+
+    def layout_tiles(self):
+        clear(self.tiles_grid)
+        tiles = [self.t_wifi] if self.net.ok else []
+        if self.bt.ok:
+            tiles.append(self.t_bt)
+        if self.power.profiles:
+            tiles.append(self.t_power)
+        if self.night.ok:
+            tiles.append(self.t_night)
+        if self.dark.ok:
+            tiles.append(self.t_dark)
+        if self.airplane.ok:
+            tiles.append(self.t_air)
+        if self.bar.clock.dunst.ok:
+            tiles.append(self.t_dnd)
+        for i, t in enumerate(tiles):
+            self.tiles_grid.attach(t, i % 2, i // 2, 1, 1)
+
+    def subpage(self, title, icon_name, settings_label=None, settings_cb=None):
+        back = Gtk.Button()
+        back.add_css_class("roundbtn")
+        back.set_child(icon("go-previous-symbolic", 16))
+        back.connect("clicked", lambda *_: self.show_page("main"))
+        head = hbox(10, back, icon(icon_name, 18), label(title, "page-title", xalign=0))
+        lst = vbox(2)
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc.set_propagate_natural_height(True)
+        sc.set_max_content_height(360)
+        sc.set_child(lst)
+        page = vbox(10, head, sc)
+        if settings_label:
+            b = Gtk.Button()
+            b.add_css_class("row")
+            b.set_child(label(settings_label, xalign=0))
+            b.connect("clicked", lambda *_: (self.pop.popdown(), settings_cb()))
+            page.append(Gtk.Separator())
+            page.append(b)
+        return page, lst
+
+    def show_page(self, name):
+        if name == "wifi":
+            self.fill_wifi(scanning=True)
+            # what NetworkManager already knows first, then a fresh scan
+            self.net.scan(lambda: (self.fill_wifi(scanning=True),
+                                   self.net.scan(lambda: self.fill_wifi(), rescan="yes")), rescan="no")
+        elif name == "bt":
+            self.fill_bt()
+        elif name == "audio":
+            self.audio.list_sinks(self.fill_audio)
+        elif name == "power":
+            self.confirming = None
+            self.fill_power()
+        self.stack.set_visible_child_name(name)
+
+    def row(self, lst, icon_name, text, sub=None, cb=None, current=False, trailing=None):
+        r = hbox(10, icon(icon_name, 16) if icon_name else Gtk.Box())
+        col = vbox(0, label(text, xalign=0, ellipsize=True))
+        if sub:
+            col.append(label(sub, "sub", xalign=0, ellipsize=True))
+        col.set_hexpand(True)
+        r.append(col)
+        if trailing:
+            r.append(trailing)
+        b = Gtk.Button()
+        b.add_css_class("row")
+        if current:
+            b.add_css_class("current")
+        b.set_child(r)
+        if cb:
+            b.connect("clicked", lambda *_: cb(b))
+        else:
+            b.set_can_target(False)
+        lst.append(b)
+        return b
+
+    # ----- sub pages
+    def fill_wifi(self, scanning=False):
+        lst = self.wifi_list
+        clear(lst)
+        if not self.net.wifi_enabled:
+            self.row(lst, None, "Wi-Fi is off", "Turn it on from the Wi-Fi tile")
+            return
+        if scanning and not self.net.networks:
+            self.row(lst, None, "Looking for networks…")
+            return
+        for n in self.net.networks:
+            sub = "Connected" if n["active"] else ("Saved" if n["ssid"] in self.net.saved else
+                                                   "Secured" if n["secure"] else "Open")
+            trailing = icon("channel-secure-symbolic", 12) if n["secure"] else None
+            self.row(lst, signal_icon(n["signal"]), n["ssid"], sub,
+                     lambda b, n=n: self.wifi_click(n, b), current=n["active"], trailing=trailing)
+        if not self.net.networks:
+            self.row(lst, None, "No networks found")
+
+    def wifi_click(self, n, b):
+        if n["active"]:
+            self.net.disconnect()
+            self.pop.popdown()
+            return
+        if n["secure"] and n["ssid"] not in self.net.saved:
+            self.ask_password(n, b)
+            return
+        self.connect_wifi(n, None, b)
+
+    def ask_password(self, n, after):
+        lst = self.wifi_list
+        entry = Gtk.PasswordEntry()
+        entry.set_show_peek_icon(True)
+        entry.set_hexpand(True)
+        entry.props.placeholder_text = f"Password for {n['ssid']}"
+        go = Gtk.Button(label="Connect")
+        go.add_css_class("row")
+        box = vbox(4, hbox(6, entry, go))
+        box.set_margin_start(8)
+        box.set_margin_end(8)
+
+        def submit(*_):
+            pw = entry.get_text()
+            if pw:
+                self.connect_wifi(n, pw, after)
+        entry.connect("activate", submit)
+        go.connect("clicked", submit)
+        # put it right under the network's row
+        lst.insert_child_after(box, after)
+        entry.grab_focus()
+
+    def connect_wifi(self, n, pw, b):
+        self.fill_status(f"Connecting to {n['ssid']}…")
+
+        def done(ok):
+            if ok:
+                self.net.refresh()
+                self.pop.popdown()
+            else:
+                self.fill_status(f"Couldn't connect to {n['ssid']}", error=True)
+                self.net.scan(lambda: self.fill_wifi())
+        self.net.connect(n, pw, done)
+
+    def fill_status(self, text, error=False):
+        clear(self.wifi_list)
+        self.row(self.wifi_list, "dialog-warning-symbolic" if error else "network-wireless-acquiring-symbolic", text)
+
+    def fill_bt(self):
+        lst = self.bt_list
+        clear(lst)
+        if not self.bt.powered():
+            self.row(lst, None, "Bluetooth is off", "Turn it on from the Bluetooth tile")
+            return
+        devs = self.bt.devices()
+        for d in devs:
+            name = prop(d, "Alias", "") or prop(d, "Name", "") or "Device"
+            conn = prop(d, "Connected", False)
+            kind = f"{prop(d, 'Icon', '') or 'bluetooth'}-symbolic"
+            theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+            self.row(lst, kind if theme.has_icon(kind) else "bluetooth-active-symbolic",
+                     name, "Connected" if conn else "Not connected",
+                     lambda b, d=d: self.bt_click(d, b), current=conn)
+        if not devs:
+            self.row(lst, None, "No paired devices", "Pair new devices in Bluetooth Settings")
+
+    def bt_click(self, d, b):
+        b.set_sensitive(False)
+        self.bt.toggle_device(d, lambda ok: self.fill_bt())
+
+    def fill_audio(self):
+        lst = self.audio_list
+        clear(lst)
+        for name, desc in self.audio.sinks:
+            cur = name == self.audio.default
+            self.row(lst, "audio-speakers-symbolic", desc, None,
+                     lambda b, n=name: (run(["pactl", "set-default-sink", n]),
+                                        GLib.timeout_add(150, lambda: self.audio.list_sinks(self.fill_audio) and False)),
+                     current=cur)
+        if not self.audio.sinks:
+            self.row(lst, None, "No outputs found")
+
+    def fill_power(self):
+        lst = self.power_list
+        clear(lst)
+        acts = [("suspend", "media-playback-pause-symbolic", "Suspend", False),
+                ("reboot", "system-reboot-symbolic", "Restart…", True),
+                ("poweroff", "system-shutdown-symbolic", "Power Off…", True),
+                ("logout", "system-log-out-symbolic", "Log Out…", True)]
+        for key, ic, text, confirm in acts:
+            if self.confirming == key:
+                b = self.row(lst, ic, f"{text.rstrip('…')} now?", "Click again to confirm",
+                             lambda _b, k=key: self.do_power(k))
+                b.add_css_class("confirm")
+            else:
+                self.row(lst, ic, text, None,
+                         lambda _b, k=key, c=confirm: self.arm(k) if c else self.do_power(k))
+
+    def arm(self, key):
+        self.confirming = key
+        self.fill_power()
+
+        def disarm():
+            if self.confirming == key:
+                self.confirming = None
+                self.fill_power()
+            return False
+        GLib.timeout_add_seconds(5, disarm)
+
+    def do_power(self, key):
+        self.pop.popdown()
+        if key == "suspend":
+            if self.lock_cmd:
+                run(self.lock_cmd)
+            self.power.logind("Suspend")
+        elif key == "reboot":
+            self.power.logind("Reboot")
+        elif key == "poweroff":
+            self.power.logind("PowerOff")
+        elif key == "logout":
+            WM.action("quit")
+
+    # ----- keys (media keys call these through the bar's actions, for the OSD)
+    def key_volume(self, arg):
+        a = self.audio
+        if arg == "mute":
+            a.toggle_mute()
+        else:
+            a.set_volume(a.volume + float(arg) / 100)
+        self.bar.osd.show(a.icon_name(), 0 if a.muted else a.volume)
+        self.update()
+
+    def key_mic(self, arg):
+        a = self.audio
+        if arg == "mute":
+            a.toggle_mic()
+        else:
+            a.set_mic(a.mic + float(arg) / 100)
+        self.bar.osd.show(a.mic_icon(), 0 if a.mic_muted else a.mic)
+        self.update()
+
+    def key_brightness(self, arg):
+        if not self.light.ok:
+            return
+        v = max(0.01, min(1.0, self.light.current() + float(arg) / 100))
+        self.light.set(v)
+        self.s_light.set(v)
+        self.bar.osd.show("display-brightness-symbolic", v)
+
+    def check_battery(self):
+        """Warn at 10% and 5% while discharging, like GNOME."""
+        p = self.power
+        if not p.has_battery() or prop(p.battery, "State", 0) != 2:
+            if self.warned:
+                self.warned.clear()
+                self.bar.withdraw("battery")
+            return
+        pct = p.percent()
+        for level, title, urgent in ((5, "Battery critically low", True), (10, "Battery low", False)):
+            if pct <= level and level not in self.warned:
+                self.warned.update(l for l in (5, 10) if l >= level)
+                left = p.battery_text()
+                self.bar.notify("battery", title, f"{pct}% remaining" + (f" · {left}" if left else ""),
+                                p.battery_icon(), urgent=urgent)
+                break
+
+    # ----- actions
+    def wm(self, action):
+        WM.action(action)
+        self.bar.refresh_soon()
+
+    def next_profile(self):
+        ps = self.power.available_profiles()
+        cur = self.power.profile()
+        i = ps.index(cur) if cur in ps else 0
+        self.power.set_profile(ps[(i + 1) % len(ps)])
+
+    def toggle_dnd(self):
+        d = self.bar.clock.dunst
+        d.set_paused(not d.paused())
+
+    def on_scroll(self, ctl, dx, dy):
+        self.audio.set_volume(self.audio.volume + (0.05 if dy < 0 else -0.05))
+        return True
+
+    def on_open(self):
+        self.layout_tiles()
+        self.update()
+
+    def poll_brightness(self):
+        if self.light.ok and self.pop.get_visible():
+            self.s_light.set(self.light.get())
+        return True
+
+    # ----- state
+    def set_compositor(self, state):
+        self.state = state or {}
+        sc = self.state.get("scale")
+        vz = self.state.get("viewfinder_zoom")
+        self.st_scale.value.set_label(f"{round(sc * 100)}%" if sc else "–")
+        self.st_vf.value.set_label(f"{round(vz * 100)}%" if vz else "–")
+
+    def update(self):
+        # bar icons
+        air = self.airplane.ok and self.airplane.active()
+        self.i_air.set_visible(air)
+        self.i_rec.set_visible(bool(self.audio.recording))
+        self.i_rec.set_tooltip_text("Microphone in use by " + ", ".join(self.audio.recording)
+                                    if self.audio.recording else None)
+        self.i_net.set_from_icon_name(self.net.icon_name())
+        self.i_net.set_visible(self.net.ok and not (air and not self.net.wired))
+        self.i_bt.set_visible(self.bt.ok and bool(self.bt.connected()))
+        self.i_vol.set_from_icon_name(self.audio.icon_name())
+        has_bat = self.power.has_battery()
+        self.i_bat.set_visible(has_bat)
+        self.l_bat.set_visible(has_bat)
+        if has_bat:
+            self.i_bat.set_from_icon_name(self.power.battery_icon())
+            self.l_bat.set_text(f"{self.power.percent()}%")
+        self.check_battery()
+        tip = []
+        if self.net.ok:
+            tip.append("Wired" if self.net.wired else (f"Wi-Fi: {self.net.ssid}" if self.net.ssid else
+                                                       "Wi-Fi: not connected"))
+        if self.audio.recording:
+            tip.insert(0, "Microphone in use by " + ", ".join(self.audio.recording))
+        if self.audio.ok:
+            tip.append(f"Volume {round(self.audio.volume * 100)}%" + (" (muted)" if self.audio.muted else ""))
+        if has_bat:
+            t = self.power.battery_text()
+            tip.append(f"Battery {self.power.percent()}%" + (f" · {t}" if t else ""))
+        self.set_tooltip_text("\n".join(tip) or None)
+
+        if not hasattr(self, "s_vol"):
+            return
+        # popover
+        self.top_bat_icon.set_visible(has_bat)
+        self.top_bat.set_text(f"{self.power.percent()}%" if has_bat else "")
+        self.top_bat_sub.set_text(self.power.battery_text() if has_bat else "")
+        self.s_vol.set(self.audio.volume if not self.audio.muted else 0, self.audio.icon_name())
+        self.s_mic.set_visible(self.audio.mic_ok)
+        self.s_mic.set(self.audio.mic if not self.audio.mic_muted else 0, self.audio.mic_icon())
+        if self.light.ok:
+            self.s_light.set(self.light.get())
+        self.t_night.set(self.night.active(), "On" if self.night.active() else "Off")
+        self.t_dark.set(self.dark.active(), "On" if self.dark.active() else "Off")
+        self.t_air.set(self.airplane.active(), "On" if self.airplane.active() else "Off")
+        self.t_wifi.set(self.net.wifi_enabled,
+                        self.net.ssid if self.net.ssid else ("Off" if not self.net.wifi_enabled else "Not connected"),
+                        "network-wireless-symbolic" if self.net.wifi_enabled else "network-wireless-disabled-symbolic")
+        if self.bt.ok:
+            on = self.bt.powered()
+            conn = self.bt.connected()
+            sub = "Off" if not on else (prop(conn[0], "Alias", "") if len(conn) == 1 else
+                                        f"{len(conn)} connected" if conn else "On")
+            self.t_bt.set(on, sub, "bluetooth-active-symbolic" if on else "bluetooth-disabled-symbolic")
+        if self.power.profiles:
+            p = self.power.profile() or "balanced"
+            self.t_power.set(p != "balanced", Power.NAMES.get(p, p), f"power-profile-{p}-symbolic")
+        d = self.bar.clock.dunst if hasattr(self.bar, "clock") else None
+        if d and d.ok:
+            self.t_dnd.set(d.paused(), "On" if d.paused() else "Off")
+        if self.pop.get_visible():
+            page = self.stack.get_visible_child_name()
+            if page == "bt":
+                self.fill_bt()
+
+
+# ---------------------------------------------------------------- the bar
+
+class LayoutButton(Gtk.Button):
+    """The keyboard layout, shown only when more than one is configured."""
+
+    def __init__(self):
+        super().__init__()
+        self.add_css_class("pill")
+        self.text = label("")
+        self.set_child(self.text)
+        self.layouts = keyboard_layouts()
+        self.set_visible(len(self.layouts) > 1)
+        self.set_tooltip_text("Keyboard layout (click for the next)")
+        self.connect("clicked", lambda *_: WM.action("switch-layout next"))
+
+    def update(self, state):
+        if state and len(self.layouts) > 1:
+            self.text.set_text((state.get("layout_short") or "").upper())
+            self.set_tooltip_text(f"{state.get('layout', '')}\nclick: next layout")
+
+
+class Bar(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        self.win = None
+        self.open_popovers = set()
+        self.sub_proc = None
+        self.soon_id = 0
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        if not LayerShell.is_supported():
+            log("the compositor has no layer-shell; giving up")
+            sys.exit(1)
+        css = Gtk.CssProvider()
+        r, g, b = (round(c * 255) for c in ACCENT)
+        css.load_from_string(f"@define-color accent rgb({r},{g},{b});\n" + CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        settings = Gtk.Settings.get_default()
+        if settings.find_property("gtk-interface-color-scheme"):
+            settings.set_property("gtk-interface-color-scheme", 2)  # dark
+        else:
+            settings.set_property("gtk-application-prefer-dark-theme", True)
+        # `gapplication action org.pancake.Bar open "'qs'"` (qs, clock, frames)
+        # Media keys: `gapplication action org.pancake.Bar volume "'+5'"` (+N, -N, mute),
+        # mic (+N, -N, mute), brightness (+N, -N); each shows the OSD.
+        for name, fn in (("open", lambda v: self.open(v)),
+                         ("volume", lambda v: self.qs.key_volume(v)),
+                         ("mic", lambda v: self.qs.key_mic(v)),
+                         ("brightness", lambda v: self.qs.key_brightness(v)),
+                         ("open-uri", lambda v: self.open_uri(v)),
+                         ("eject", lambda v: self.drives.eject(v))):
+            act = Gio.SimpleAction.new(name, GLib.VariantType.new("s"))
+            act.connect("activate", lambda _a, v, fn=fn: self.win and fn(v.unpack()))
+            self.add_action(act)
+
+    def do_activate(self):
+        if self.win:
+            return
+        win = Gtk.ApplicationWindow(application=self)
+        win.add_css_class("pancake-bar")
+        LayerShell.init_for_window(win)
+        LayerShell.set_namespace(win, "pancake-bar")
+        LayerShell.set_layer(win, LayerShell.Layer.TOP)
+        for e in (LayerShell.Edge.TOP, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+            LayerShell.set_anchor(win, e, True)
+        LayerShell.auto_exclusive_zone_enable(win)
+        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.NONE)
+        self.win = win
+
+        self.mode = ModeButton()
+        self.frames = Frames(self)
+        self.clock = Clock(self)
+        self.tray = Tray(self)
+        self.qs = QuickSettings(self)
+        self.layout = LayoutButton()
+
+        start = hbox(4, self.mode, self.frames)
+        end = hbox(4, self.tray, self.layout, self.qs)
+        cb = Gtk.CenterBox()
+        cb.add_css_class("bar")
+        cb.set_start_widget(start)
+        cb.set_center_widget(self.clock)
+        cb.set_end_widget(end)
+        self.add_edge_clicks(cb)
+        win.set_child(cb)
+        win.present()
+
+        self.osd = OSD(self)
+        self.polkit = PolkitPrompt(self)
+        self.drives = Drives(self)
+        self.hold_power_key()
+
+        self.poll()
+        GLib.timeout_add(1000, self.poll)
+        self.subscribe()
+
+    def add_edge_clicks(self, cb):
+        """The bar sits on the screen edge, so the pointer is often thrown
+        all the way up: a click above or below a button (in its margin, on
+        the bar itself) counts as a click on it. Buttons claim their own
+        clicks, so this only sees presses that hit no button."""
+        def target(x):
+            w = cb.pick(x, cb.get_height() / 2, Gtk.PickFlags.DEFAULT)
+            while w is not None and w is not cb:
+                if isinstance(w, Gtk.Button):
+                    return w if w.get_sensitive() and w.get_mapped() else None
+                w = w.get_parent()
+            return None
+
+        g = Gtk.GestureClick(button=0)
+        def pressed(gst, _n, x, _y):
+            btn = gst.get_current_button()
+            if btn != 1:
+                b = target(x)
+                fn = getattr(b, "other_click", None)
+                if fn is not None:
+                    fn(btn)
+        def released(gst, _n, x, _y):
+            if gst.get_current_button() == 1:
+                b = target(x)
+                if b is not None:
+                    b.emit("clicked")
+        g.connect("pressed", pressed)
+        g.connect("released", released)
+        cb.add_controller(g)
+
+        # light the button a click would hit, also from its margin
+        lit = [None]
+        def light(b):
+            if b is lit[0]:
+                return
+            if lit[0] is not None:
+                lit[0].remove_css_class("edgehover")
+            lit[0] = b
+            if b is not None:
+                b.add_css_class("edgehover")
+        m = Gtk.EventControllerMotion()
+        m.connect("enter", lambda _c, x, _y: light(target(x)))
+        m.connect("motion", lambda _c, x, _y: light(target(x)))
+        m.connect("leave", lambda *_: light(None))
+        cb.add_controller(m)
+
+    def open(self, what):
+        if what == "qs":
+            self.qs.pop.popup()
+        elif what in ("wifi", "bt", "audio", "power"):
+            self.qs.pop.popup()
+            self.qs.show_page(what)
+        elif what == "clock":
+            self.clock.pop.popup()
+        elif what == "frames":
+            self.frames.set_in_module(True)
+        elif what == "notify-test":
+            self.notify("test", "Pancake bar", "Notifications from the bar work.",
+                        "dialog-information-symbolic", buttons=[("Open home", "app.open-uri",
+                                                                 GLib.filename_to_uri(os.path.expanduser("~")))])
+        elif what == "close":
+            for p in list(self.open_popovers):
+                p.popdown()
+            self.frames.hide()
+
+    # keyboard focus only while a popover is open, so clicks on the bar never
+    # steal it from the window being worked in
+    def popover_opened(self, p):
+        self.open_popovers.add(p)
+        LayerShell.set_keyboard_mode(self.win, LayerShell.KeyboardMode.ON_DEMAND)
+
+    def popover_closed(self, p):
+        self.open_popovers.discard(p)
+        if not self.open_popovers:
+            LayerShell.set_keyboard_mode(self.win, LayerShell.KeyboardMode.NONE)
+
+    def hold_power_key(self):
+        """Like GNOME: the power button opens the power menu (bound to
+        XF86PowerOff in the config) instead of logind switching off at once.
+        The inhibitor lasts as long as the bar runs."""
+        r = WM.request("Bindings")
+        keys = (r or {}).get("Bindings", {}).get("keys", [])
+        if not any(k.get("trigger") == "XF86PowerOff" and "org.pancake.Bar" in k.get("action", "")
+                   for k in keys):
+            return  # not bound to the bar: leave the button to logind
+        bus = system_bus()
+        if bus is None:
+            return
+        try:
+            _ret, fds = bus.call_with_unix_fd_list_sync(
+                "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+                "Inhibit", GLib.Variant("(ssss)", ("handle-power-key", "Pancake",
+                                                   "The power button opens the power menu", "block")),
+                GLib.VariantType.new("(h)"), Gio.DBusCallFlags.NONE, 2000, None, None)
+            self.power_key_fd = fds.steal_fds()
+        except GLib.Error as e:
+            log(f"power key inhibitor: {e.message}")
+
+    # ----- notifications (to dunst, through GIO's freedesktop backend)
+    def notify(self, nid, title, body="", icon_name=None, urgent=False, buttons=()):
+        n = Gio.Notification.new(title)
+        if body:
+            n.set_body(body)
+        if icon_name:
+            n.set_icon(Gio.ThemedIcon.new(icon_name))
+        if urgent:
+            n.set_priority(Gio.NotificationPriority.URGENT)
+        for text, action, target in buttons:
+            n.add_button_with_target(text, action, GLib.Variant("s", target))
+        self.send_notification(nid, n)
+
+    def withdraw(self, nid):
+        self.withdraw_notification(nid)
+
+    def open_uri(self, uri):
+        try:
+            Gio.AppInfo.launch_default_for_uri(uri, None)
+        except GLib.Error as e:
+            log(f"open {uri}: {e.message}")
+
+    def dunst_changed(self):
+        if hasattr(self, "qs"):
+            self.qs.update()
+
+    # ----- compositor state
+    def apply_state(self, state):
+        self.state = state
+        self.mode.update(state)
+        self.qs.set_compositor(state)
+        self.layout.update(state)
+
+    def poll(self):
+        self.apply_state(WM.state())
+        self.frames.update(WM.frames())
+        return True
+
+    def refresh_soon(self):
+        if not self.soon_id:
+            self.soon_id = GLib.timeout_add(120, self._soon)
+
+    def _soon(self):
+        self.soon_id = 0
+        self.poll()
+        return False
+
+    def subscribe(self):
+        """Instant mode changes: driftwm pushes the whole state while it changes."""
+        def on_line(line):
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                return
+            st = msg.get("State") if isinstance(msg, dict) else None
+            if isinstance(st, dict) and "viewfinder" in st:
+                self.apply_state(st)
+        if shutil.which("driftwm"):
+            self.sub_proc = stream_lines(["driftwm", "msg", "--json", "subscribe"], on_line)
+
+
+def main():
+    app = Bar()
+    return app.run(sys.argv[:1])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -48,7 +48,7 @@ and add two entries to your system's `modules = [ ... ];` list:
 list and write `pancake.nixosModules.default` instead.)
 
 That's all Pancake needs. It doesn't touch niri, DMS or your other
-sessions: it adds a "Pancake" session, its own bar (waybar), dock and
+sessions: it adds a "Pancake" session, its own bar, dock and
 notifications (dunst) that only run inside it, and the xdg portals it
 needs for screen sharing. Those are added next to your GNOME/gtk portals,
 not instead of them.
@@ -95,8 +95,8 @@ To check that it builds first, without touching your system:
 `nix build ~/src/pancake --override-input driftwm path:$HOME/src/driftwm`.
 
 Then log out of niri. In tuigreet press F3, pick **Pancake** and log in.
-To get back, log out of Pancake (the power icon on the right of the bar,
-click twice) and pick niri. Without greetd (GDM, SDDM), Pancake is in the
+To get back, log out of Pancake (click the status icons on the right of
+the bar, then the power button, then Log Out twice) and pick niri. Without greetd (GDM, SDDM), Pancake is in the
 login screen's session menu instead.
 
 The automatic updater (`nixos-updater`) doesn't need anything special: a
@@ -119,7 +119,9 @@ With a mouse:
 | Mod+H/J/K/L or arrows | Focus the tile left/down/up/right |
 | Mod+Shift+H/J/K/L | Swap tiles |
 | Mod+Shift+1…9, Mod+1…9 | Save the current frame under a number, go back to it |
-| Mod+Ctrl+Shift+Q, or the power icon on the bar (click twice) | Log out |
+| Mod+Ctrl+Shift+Q, or the bar's quick settings → power → Log Out | Log out |
+| Mod+Esc | Lock the screen (it also locks after 5 idle minutes) |
+| Print, Shift+Print, Alt+Print | Screenshot of the screen, an area, the window (saved in Pictures/Screenshots) |
 
 On a touchpad:
 

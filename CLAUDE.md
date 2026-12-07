@@ -206,7 +206,15 @@ Scores candidate frame positions only by shape and fit — **no zone/grouping lo
   axis/position with the widest gap between the windows' current (frame-clipped)
   rects, size ratio from the groups' current extents (clamped 25–75%), slight bias
   to split along the longer axis. 8 px gaps/margins.
-- Selection: windows ≥50% inside the frame, plus the window under the crosshair.
+- Selection: windows ≥50% inside the frame, or whose visible part fills ≥⅕
+  of the frame, plus the window under the crosshair. User, 2026-12-06: "a
+  rule that is intuitive and physically plausible": a window is in the
+  picture if most of it is in, or if it is a real piece of the picture;
+  slivers and corners peeking in stay out. Before, a terminal filling a
+  quarter of a frame left between snug shots dropped out by a few px
+  (50.9% in). driftwm: `pancake::SHOT_FRAME_SHARE` in `select_shot`, so
+  rings, zoom-in, aim scoring and swipes all share it. The browser
+  prototypes still use the 50% rule only.
 - Framing on zoom-in: the selected set is tiled in the screen-sized frame that
   moves its windows least, and the viewfinder moves there as it zooms in (so the
   tiles grow out of where the windows are, and no stray windows show through
@@ -318,7 +326,20 @@ Zones are only for a realistic test layout; the magnet ignores them.
     from Map at 0.85. Over a locked shot a 3-finger swipe follows the fingers
     on a stiff leash (no momentum), then jumps to `snug_shot_toward` (nearest
     good shot within 45° of the swipe, any angle; frame edges aligned to window
-    edges; shots that only take a subset of the current one are skipped).
+    edges).
+    **One ranking** (2026-12-06 rework, `snug_shot_within`; user: fix
+    the model, not edge cases): every candidate is a *set of windows*,
+    judged only by the windows at home: "that way" and distance are
+    measured from the current set's box centre to the candidate's, and fit
+    is `set_fit` (the set tiled into a screen centred on it: stretch from
+    home sizes, coverage, any window that screen cuts), never the frame
+    that found it. Score `fit · e^(−dist/screen) · cos²`. Candidates:
+    sets that aligned frames take (with a window new to the shot), saved
+    frames, and narrowed subsets of the current shot when they fit better
+    than the whole shot (a full window squeezed beside a half one stands
+    alone, so C+R ← swipe → C → L even with no trail); a narrowing that
+    fits worse is only the last resort, as below. Bug it fixed: C+R locked
+    from the viewfinder skipped C, since subsets were never candidates.
     Past the end of a row (no new shot that way) the swipe narrows instead:
     `narrow_toward` drops the trailing group of the current set (the first
     windows a line across the swipe's main axis separates off, overlap
@@ -338,7 +359,7 @@ Zones are only for a realistic test layout; the magnet ignores them.
     no borders): the swipe is quantized to one of 8 sectors
     (`shot_nav::sector`), and the frame next door edge to edge
     (`neighbour_frame`) is taken if empty (`is_empty_frame`: nothing under
-    its centre, no window more than 5% inside). Order: snug shot → narrowing
+    its centre, no window more than 5% inside). Order: ranked shot (incl. better-fitting subsets) → last-resort narrowing
     (straight swipes only) → empty neighbour → fall back. Diagonal swipes
     search snug shots within 30° (`DIAGONAL_ANGLE_DEG`) instead of 45°, so
     they reach the diagonal slot. An empty frame locks as an empty shot
@@ -376,7 +397,10 @@ Zones are only for a realistic test layout; the magnet ignores them.
     as it would tile (`least_motion_view`), and the fling is re-aimed
     (`velocity_to_rest`) so the ordinary coast stops exactly there, then glides
     the last px (`coast_to`). Slow release (< 300 u/s) settles onto a shot
-    within 0.35 W; no shot near → free coast. A pan that started on a shot
+    within 0.35 W; no shot near → free coast. Fingers brought to a stop
+    before lifting (< 100 u/s, `STOPPED`; samples older than 80 ms at the
+    release's time are dropped, so a pause counts) leave the frame exactly
+    where it was put (user, 2026-12-06: careful placement must not snap). A pan that started on a shot
     (frame within 0.05 W of one) and carried the frame ≥ 0.15 W
     (`LEAVE_AFTER`) never lands back on that shot (`shot_near_where`
     filters its window set out): the perfectly fitting shot it left used
@@ -393,10 +417,16 @@ Zones are only for a realistic test layout; the magnet ignores them.
     back; release landing does the snapping. Tiled-stage swipes unchanged.
   - Pinch anchor (`pancake_pinch_camera`): about the cursor in the map,
     about the frame centre in the viewfinder, sliding smoothly between them
-    over zoom 0.4–0.6 (smoothstep). Zooming in with the frame up converges
-    on the shot it snaps to (`snapped_center`, found once per pinch): each
-    step covers its share of the log-zoom left to 1.0, so it lands exactly
-    there at full size. A pinch released in the viewfinder stage settles on
+    over zoom 0.4–0.6 (smoothstep). Zooming in converges on a target found
+    once per pinch: each step covers its share of the log-zoom left to 1.0,
+    so it lands exactly there at full size. From the map the target is the
+    shot the frame snaps to (`snapped_center`). From the viewfinder stage
+    (the frame was put there) it is `aimed_shot`: the shot the frame sits
+    on (within `ON_SHOT` 0.05 W of the best shot near), else the windows
+    it shows, framed as they tile, and the release locks exactly that set
+    (`TouchNav::zoom_set`). User, 2026-12-06: a frame left between Discord
+    and a terminal pinched into Discord alone (the snug shot nearby) while
+    the mouse wheel took both. A pinch released in the viewfinder stage settles on
     that shot too. The pointer keeps its screen position.
   - A click on a window in the map (driftwm's pick mode, zoom < 0.5) steps
     into the viewfinder stage framing that window's shot
@@ -411,7 +441,12 @@ Zones are only for a realistic test layout; the magnet ignores them.
     at the viewfinder stage: pointer within 12% of the frame's short side of a
     mark → corner = quarter, edge = half, centre (a small ring shown while
     dragging) = full; the mark gets an accent dot and the zone previews (rounded, tinted); release
-    resizes/moves the window there. Zone rects = frame less the tiler's outer
+    resizes/moves the window there. Each edge/corner mark has an inside
+    and an outside half (`frame_zones::Target`, `target_at`): the pointer
+    beyond the frame's edge → the window fills the whole neighbouring
+    screen in the mark's direction (`neighbour_frame`, diagonal for
+    corners; the dot is drawn outside the edge). User, 2026-12-06.
+    Zone rects = frame less the tiler's outer
     inset, split by `snap_gap`, so a zoned set is already its own tiling.
     The frame is sized as a tiled shot (`shot_area_on`: usable area with the
     dock hidden, since tiling hides it) even while the dock shows, and a
@@ -471,7 +506,7 @@ Zones are only for a realistic test layout; the magnet ignores them.
     windows keep their share of the screen and shots still fit. Applies
     through the wlr-output-management path, remembered per output in
     `$XDG_STATE_HOME/driftwm/output-scales` (outranks `[[outputs]] scale`;
-    reset forgets). IPC `state` reports `scale`; bar module `custom/scale`;
+    reset forgets). IPC `state` reports `scale`; bar quick settings stepper;
     mod+ctrl+=/-/0.
   - **One big table, no workspaces** (user, 2026-12-05): no preset bookmarks;
     frames are saved by number. `frame-save [N]` / `frame-go N` /
@@ -515,13 +550,16 @@ Zones are only for a realistic test layout; the magnet ignores them.
     a tile back on the table (`pancake_put_back` → `float_out_of_lock`).
     Keyboard zoom in/out steps the viewfinder when it is up. zoom-to-fit
     (bound to the mod key tapped alone, user 2026-12-05) =
-    `pancake_show_everything`: lets go of the shot, fits every window at
-    home, and a second tap goes back to the mode and place it left
-    (`EverythingReturn`: locked shot, mouse viewfinder overview/preview at
-    its frame, touchpad viewfinder stage, or plain camera + zoom). User,
-    2026-12-06: panning the map in between must not lose the way back, so
-    it no longer depends on driftwm's `overview_return`; only entering
-    another mode (any viewfinder) makes the next tap a fresh fit.
+    `pancake_show_everything`, a toggle out and in. From a shot or any
+    viewfinder: let go, fit every window at home. In the map (`in_map`):
+    `pancake_zoom_into_nearest` locks the shot nearest the **pointer**
+    (`snapped_center` of a frame centred on it: best shot near, an empty
+    neighbour of one, else what it takes; empty table = empty shot), as a
+    pinch in settles. User, 2026-12-06, after testing: the tap in the map
+    should "simply zoom into the nearest fit/frame". This replaced the
+    `EverythingReturn` way back (second tap returned to the mode and place
+    the first left, kept across map panning, dropped on focus change, also
+    left by a pinch out), which kept landing in old or empty places.
   - Session restore: `[session] restore_windows = "relaunch"` in
     `config/driftwm.toml` (user, 2026-12-05). driftwm's default (`true`) brought
     windows open at logout back as blank stand-ins that only relaunch when
@@ -536,40 +574,139 @@ Zones are only for a realistic test layout; the magnet ignores them.
   - Config: `config/driftwm.toml` is canonical (mod = Super, autostart
     `pancake-autostart`); the nested runner derives `dev/driftwm-dev.toml`
     (mod = Alt) and puts `dev/bin/pancake-autostart` on PATH.
-  - Bar: `bar/` (waybar config, style, `pancake-status` custom module).
-    Frame numbers are `cffi/frames`, a waybar CFFI module in C/GTK3
-    (`bar/pancake-frames.c`, installed at
-    `/usr/local/lib/pancake/pancake-frames.so`): buttons per saved frame
-    + "+", same clicks as before. Hovering the numbers opens **one** shared
-    minimap popup under the module (user, 2026-12-05: not a popup per
-    number): a GTK_WINDOW_POPUP (xdg_popup of the bar via gdk_window_move_to_rect,
-    anchored at the module's left edge), cairo drawing of windows at home,
-    every saved frame numbered, the hovered number's frame amber (button
-    gets class `hover`), current view dashed. Sliding along the numbers only
-    moves the highlight; the popup closes 350 ms after the pointer is off
-    both. With the pointer inside it every saved frame lights up amber with
-    a number badge (user, 2026-12-05), the one under the pointer strongest
-    (and its bar number with it). Hovering a window highlights it ("go to
-    <app>") and a click runs `driftwm msg focus --id` (which goes to its
-    shot); a click on a frame's empty part runs frame-go ("go to frame N"). Polls `driftwm msg frames`
-    each second. Built in the pancake-bar image (nested), by
-    `bar/build-frames.sh` (native installer, Fedora) and in
-    `vm/build-driftwm.sh` (Debian trixie, libgtk-3-dev).
-    Nested it runs from a container (`bar/run-nested.sh`, image pancake-bar).
-    Running apps live in the dock, so the bar has no taskbar.
-    Log out: power icon at the bar's right end (`custom/power`,
-    `pancake-status power|logout`); click arms it ("Log out?", red), a second
-    click within 4 s runs `driftwm msg action quit`, which ends the session
-    (driftwm-session returns to GDM). Keyboard: mod+ctrl+shift+q (driftwm default).
+  - Bar (2026-12-06, replaced waybar; user: the waybar bar was
+    "half-baked"): `bar/pancake-bar`, Python GTK4 + gtk4-layer-shell like
+    the dock, single instance `org.pancake.Bar`, namespace `pancake-bar`,
+    Top layer, exclusive zone, keyboard mode NONE except while one of its
+    popovers is open (ON_DEMAND, for the Wi-Fi password entry). Talks to
+    driftwm over the IPC socket directly (JSON line per request, `State` +
+    `Frames` polled each second, `subscribe` for instant mode changes).
+    Accent = driftwm's `overlay::ACCENT` blue.
+    Left: mode button (drawn icon: scattered windows / brackets / tiles +
+    Map/Viewfinder/Tiled; click = viewfinder toggle, scroll = in/out), then
+    saved-frame numbers + "+" (click go / save new, middle = save here,
+    right = forget) with **one** shared minimap popover on hover (user,
+    2026-12-05: not a popup per number): windows at home, frames numbered,
+    current view dashed; sliding along the numbers moves the highlight;
+    closes 350 ms after the pointer leaves both; inside it every frame
+    gets a badge, click a window = focus (goes to its shot), a frame's
+    empty part = frame-go. Polish pass (user, 2026-12-06: the minimap
+    "looked very prototyped", "+" did nothing): windows as cards with
+    their app icon (a `Gtk.Fixed` of `Gtk.Image`s over the drawing;
+    app_id → desktop entry via `Apps`), frame tint under and outline over
+    the windows, dot-grid table, map height follows the table's shape.
+    The minimap is just the map, no text but the frame badges (user,
+    2026-12-06: header, status line and key hints removed as excess).
+    "+" is dimmed when the view is saved already (a click then flashes
+    its number); a new number flashes on save.
+    IPC gotcha (it was why clicking a window did nothing): the `Focus`
+    request's `WindowSelector` is untagged, so it is `{"Focus": 5}`;
+    `{"Focus": {"Id": 5}}` is rejected as invalid.
+    GTK gotcha (it was the "+" bug, and tray left-clicks too): an extra
+    `GestureClick` on a `Gtk.Button` never sees a left release (the
+    button claims the sequence on release). Use `clicked` for left and a
+    gesture's `pressed` for middle/right, as the dock does.
+    Centre: clock → calendar + dunst history (org.dunstproject.cmd0 over
+    D-Bus: list, remove, clear) + Do Not Disturb (`paused`); a dot on the
+    clock while history is non-empty.
+    Right: StatusNotifierItem tray (owns org.kde.StatusNotifierWatcher,
+    else hosts the existing one; dbusmenu menus drawn as a popover with
+    submenu pages), then status icons (Wi-Fi, Bluetooth when a device is
+    connected, volume, battery %) → GNOME-style quick settings: battery +
+    Settings (gnome-control-center with XDG_CURRENT_DESKTOP=GNOME), Lock
+    (only if swaylock/gtklock/hyprlock is installed: none is on the
+    user's machine), Power page (Suspend; Restart/Power Off/Log Out ask
+    a second click, via logind / `action quit`); volume slider (wpctl,
+    `pactl subscribe`; output picker page), brightness slider (sysfs read,
+    logind `SetBrightness`, no root); tiles Wi-Fi (nmcli, `nmcli monitor`;
+    list page shows cached networks then rescans; secured unknown network
+    = inline password sent on nmcli's stdin), Bluetooth (BlueZ object
+    manager; paired devices connect/disconnect), Power Mode (UPower
+    PowerProfiles, cycles), Do Not Disturb; "Pancake" steppers for display
+    scale and viewfinder zoom (− / + / click value = reset). Scroll on the
+    status icons = volume ±5%.
+    Also in the bar process (2026-12-06, "until a reasonably complete
+    desktop"): **polkit agent** (`PolkitPrompt`: speaks
+    org.freedesktop.PolicyKit1.AuthenticationAgent over D-Bus itself and
+    registers for the logind session found via `GetUser`→`Display`; a
+    PyGObject `PolkitAgent.Listener` subclass segfaults because the async
+    vfunc loses its user_data; `PolkitAgent.Session` runs the helper, and
+    on this machine PAM may pass by face (pam_gaze), so info text is shown
+    neutrally; never cancel a session from its own `completed`). **OSD**
+    (layer `pancake-osd`, no input region) for the bar actions `volume`,
+    `mic`, `brightness` (`+N`/`-N`/`mute`), bound to the XF86 keys in
+    `config/driftwm.toml` via `gapplication action org.pancake.Bar …`
+    (wpctl fallback). The OSD's exclusive zone is -1 (with 0, layer-shell
+    stacked its margin on top of the dock's zone, even with the dock hidden);
+    it sits 86 px up over the dock, 40 px while a tiled shot hides it.
+    Bar buttons light up (`edgehover`) when the pointer is in the bar margin
+    above/below them, matching the edge clicks; bar popovers hang 6 px
+    below the bar (`POPOVER_GAP`). Brightness goes through logind, so brightnessctl is
+    not needed. Mic slider; amber mic icon on the bar while an app records
+    (`pactl list source-outputs`, monitors skipped). Tiles: Night Light
+    (wlsunset at 4000/4001 K = always warm, remembered in
+    `$XDG_STATE_HOME/pancake/night-light`), Dark Style (gsettings
+    color-scheme), Airplane Mode (`rfkill block all`). Media card (MPRIS)
+    in the clock popover. USB/SD automount (`Gio.VolumeMonitor`) with an
+    Open/Eject notification; battery warnings at 10%/5%; notifications go
+    out as `Gio.Notification` (fdo backend → dunst, buttons → app actions
+    `open-uri`, `eject`). Keyboard layout pill when the config lists more
+    than one layout (click = `switch-layout next`). Power key: when the
+    compositor binds XF86PowerOff to the bar, the bar holds logind's
+    `handle-power-key` inhibitor and the key opens the power page.
+    Session helpers in `session/`: `pancake-lock` (swaylock with
+    `swaylock.conf`), `pancake-idle` (swayidle: lock 5 min, `wlopm --off`
+    10 min, lock before sleep / on lock-session; env overrides),
+    `pancake-screenshot screen|region|window` (Pictures/Screenshots +
+    clipboard + notification; Print / Shift+Print / Alt+Print), `dunstrc`
+    (used unless ~/.config/dunst/dunstrc exists). gnome-keyring secrets
+    are started by the autostart. mod+Escape locks. The native installer
+    dnf-installs swaylock swayidle wlopm wlsunset grim slurp wl-clipboard
+    gnome-keyring libnotify python3-cairo. Not run live here (the auto-mode
+    classifier refused unpacked gamma/DPMS tools): swaylock, swayidle,
+    wlsunset, wlopm.
+    Known gaps: the bar and dock only appear on one monitor; no screen
+    recording; no display-arrangement UI beyond the scale stepper.
+    Test hook: `gapplication action org.pancake.Bar open "'qs'"` (qs, wifi,
+    bt, audio, power, clock, frames, notify-test, close) opens a popover
+    without a click.
+    Screenshots: `grim` (driftwm has wlr-screencopy; on this machine it is
+    unpacked from Fedora's RPM into `~/.local/bin`).
+    nm-applet / blueman-applet / lxpolkit are no longer autostarted (quick
+    settings and the bar's polkit agent cover them). Running apps live in the dock, so the bar has no taskbar.
+    Log out also: mod+ctrl+shift+q (driftwm default).
   - Dock: `dock/pancake-dock` (Python, GTK4 + gtk4-layer-shell, single instance
     `org.pancake.Dock`). GNOME-style pill on the bottom (Top layer, exclusive
     zone): pinned apps, then running unpinned apps, then Show Apps. Windows come
     from `driftwm msg --json subscribe`; click focuses (cycles an app's windows)
     via `focus --id`, launches via `action exec` so the compositor spawns it
     with the session env. Middle-click = new window; right-click = window list,
-    desktop actions, pin/unpin, quit. Show Apps / `pancake-dock --apps` / mod+a
-    = full-screen app grid (Overlay layer, exclusive zone 0 so the dock stays
-    visible and droppable): type to search, Enter launches the first match.
+    desktop actions, pin/unpin, quit (menus in the bar's dark menu look).
+    Show Apps / `pancake-dock --apps` = full-screen app grid (Overlay layer,
+    exclusive zone 0 so the dock stays visible and droppable): type to
+    search (ranked, best match first and highlighted), Enter opens it,
+    Down/arrows move the flowbox cursor, Up from the top row returns to the
+    search. mod+a = the **launcher** (user, 2026-12-06: wanted it like
+    wofi): `Launcher`, a 560 px panel near the top, the dock's
+    `launcher` action (`gapplication action org.pancake.Dock launcher`, so
+    no Python starts per press; `pancake-dock --launcher` as fallback).
+    Results follow every key (`rank`: name exact > prefix > word start >
+    initials > substring > other fields > letters in order, one-letter
+    queries word starts only, results under 40% of the best dropped, plus
+    frecency from `$XDG_STATE_HOME/pancake/launches.json`, which every
+    dock/grid/launcher launch records). Empty query = recent apps, filled
+    up with pins. Up/Down, Tab, Ctrl+N/P/J/K, Enter, Esc (clears, then
+    closes), click outside closes; a command on PATH no app is named after
+    is offered as "Run …" (first when no app name matched). No
+    select-on-hover: the window opens under the pointer.
+    GNOME-only entries (Settings, Help: `OnlyShowIn=GNOME`) are listed and
+    launched with `XDG_CURRENT_DESKTOP=GNOME` (gnome-control-center exits
+    otherwise, so the default Settings pin used to do nothing).
+    The pill is `halign` centre and the window is shrunk after each rebuild
+    (`set_default_size(1, 1)`): a layer surface grows with its content but
+    never shrinks, which left empty space in the pill after an unpinned
+    app closed. Show Apps is an icon-sized tile like the apps; focus dot
+    in the bar's accent blue.
     Drag from the grid, a running icon or a `.desktop` file onto the dock to pin
     at the drop spot; drag a pin along to reorder, off the dock to unpin.
     Pins: `~/.config/pancake/dock.json`. Nested it runs on the host with
@@ -613,9 +750,8 @@ Zones are only for a realistic test layout; the magnet ignores them.
     `viewfinder-zoom up|down|next|reset|45%` (`src/viewfinder_zoom.rs`),
     5% steps, remembered in `$XDG_STATE_HOME/driftwm/viewfinder-zoom`
     (outranks the config; reset forgets; tests ignore the file). An open
-    overview re-zooms live. Bar button `custom/vfzoom` ("⌖ 60%",
-    `pancake-status vfzoom`, next to the viewfinder status): scroll ±5%,
-    click up (wraps), right-click down, middle reset. IPC `state` reports
+    overview re-zooms live. Stepper in the bar's quick settings (− / +,
+    click the value to reset). IPC `state` reports
     `viewfinder-zoom`.
   - Overlay look (user, 2026-12-06: amber outlines looked bad, the band hid
     what it selected, snapping looked hacked): every overlay piece is an

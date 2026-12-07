@@ -16,9 +16,4 @@ podman run --rm --security-opt label=disable \
 	cargo build --release --locked --target-dir /src/target/debian-trixie
 mkdir -p "$HERE/out/driftwm"
 cp "$SRC/target/debian-trixie/release/driftwm" "$HERE/out/driftwm/driftwm"
-# The bar's frame-number module, against trixie's GTK 3.
-podman run --rm --security-opt label=disable -v "$HERE/../bar":/src -w /src \
-	localhost/pancake-driftwm-debian \
-	sh -c 'mkdir -p build && gcc -shared -fPIC -O2 -o build/pancake-frames-debian.so pancake-frames.c $(pkg-config --cflags --libs gtk+-3.0)'
-cp "$HERE/../bar/build/pancake-frames-debian.so" "$HERE/out/driftwm/pancake-frames.so"
-echo "built $HERE/out/driftwm/driftwm and pancake-frames.so"
+echo "built $HERE/out/driftwm/driftwm"

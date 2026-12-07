@@ -1,0 +1,48 @@
+# Notifications in Pancake's look: top right under the bar, dark, rounded.
+# Used unless you have your own ~/.config/dunst/dunstrc.
+[global]
+    origin = top-right
+    offset = (12, 44)
+    width = (300, 380)
+    notification_limit = 5
+    layer = overlay
+    padding = 12
+    horizontal_padding = 14
+    text_icon_padding = 12
+    gap_size = 8
+    separator_height = 0
+    frame_width = 1
+    frame_color = "#ffffff18"
+    corner_radius = 14
+    font = Adwaita Sans 10
+    markup = full
+    format = "<b>%s</b>\n%b"
+    alignment = left
+    word_wrap = yes
+    ellipsize = end
+    icon_position = left
+    min_icon_size = 32
+    max_icon_size = 48
+    show_indicators = no
+    progress_bar_frame_width = 0
+    progress_bar_corner_radius = 3
+    highlight = "#66a3ff"
+    mouse_left_click = do_action, close_current
+    mouse_middle_click = close_current
+    mouse_right_click = context
+
+[urgency_low]
+    background = "#1d1d20f2"
+    foreground = "#c8c8cc"
+    timeout = 5
+
+[urgency_normal]
+    background = "#1d1d20f2"
+    foreground = "#e8e8ea"
+    timeout = 8
+
+[urgency_critical]
+    background = "#1d1d20f2"
+    foreground = "#e8e8ea"
+    frame_color = "#e5484d"
+    timeout = 0

@@ -1,0 +1,22 @@
+#!/bin/sh
+# pancake-screenshot [screen|region|window]
+# Saves to ~/Pictures/Screenshots (like GNOME), copies the image, and says so
+# in a notification (click "Show" to open it).
+mode=${1:-screen}
+pics=$(xdg-user-dir PICTURES 2>/dev/null)
+[ -n "$pics" ] && [ "$pics" != "$HOME" ] || pics=$HOME/Pictures
+dir=$pics/Screenshots
+mkdir -p "$dir"
+f="$dir/Screenshot from $(date '+%Y-%m-%d %H-%M-%S').png"
+case $mode in
+region) g=$(slurp -d) || exit 0; grim -g "$g" "$f" ;;
+window) driftwm msg screenshot window -o "$f" >/dev/null ;;
+*) grim "$f" ;;
+esac
+[ -s "$f" ] || { notify-send -a Screenshot -u critical "Screenshot failed" "Is grim installed?"; exit 1; }
+command -v wl-copy >/dev/null && wl-copy --type image/png <"$f"
+(
+	act=$(notify-send -a Screenshot -i "$f" -A show=Show --wait \
+		"Screenshot captured" "Saved in Pictures/Screenshots and copied to the clipboard")
+	[ "$act" = show ] && xdg-open "$f"
+) >/dev/null 2>&1 &
