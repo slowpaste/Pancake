@@ -5,10 +5,10 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     # The driftwm fork, branch `pancake`. Its source only: it is built with
     # the system's nixpkgs so it shares glibc with the Mesa driver it loads.
-    # Override with wherever your clone is, e.g.
+    # Override with a local clone, e.g.
     #   --override-input driftwm git+file:///home/you/src/driftwm?ref=pancake
     driftwm = {
-      url = "git+file:///home/ecca/Projects/driftwm?ref=pancake";
+      url = "github:slowpaste/driftwm/pancake";
       flake = false;
     };
   };

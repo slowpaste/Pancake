@@ -3,18 +3,18 @@
     "driftwm": {
       "flake": false,
       "locked": {
-        "lastModified": 1796541414,
-        "narHash": "sha256-eKtoLdzSitCOSwzFFMycLHcctGqXdnTx8UFLrmP8Uu8=",
-        "ref": "pancake",
-        "rev": "312bb71391704cab81eeefcc39d3ea3bad8981fe",
-        "revCount": 1625,
-        "type": "git",
-        "url": "file:///home/ecca/Projects/driftwm"
+        "lastModified": 1796615037,
+        "narHash": "sha256-3dgG0DuzcFtDlV2zRWcREPYRFIGwwikFYS9tv1Thz/c=",
+        "owner": "slowpaste",
+        "repo": "driftwm",
+        "rev": "3b49ba0ce5bdf4d694f0b46fcbee47ed209281f6",
+        "type": "github"
       },
       "original": {
+        "owner": "slowpaste",
         "ref": "pancake",
-        "type": "git",
-        "url": "file:///home/ecca/Projects/driftwm"
+        "repo": "driftwm",
+        "type": "github"
       }
     },
     "nixpkgs": {
