@@ -32,7 +32,7 @@ path = "/usr/local/share/pancake/wallpapers/pastel.glsl"
 shots = true
 
 # One big table, no preset places: the bar's numbers are the frames you save
-# (mod+shift+N), and mod+N brings that frame back, tiled.
+# (mod+ctrl+N, or the bar's "+"), and mod+N brings that frame back, tiled.
 [navigation.bookmarks]
 
 # The viewfinder's zoom in percent (the mouse overview and the touchpad's
@@ -43,14 +43,33 @@ viewfinder = 60
 # How far a 3-finger pan in the touchpad's viewfinder stage moves the table,
 # as a multiple of the finger travel (1 = follows the fingers, as the map does).
 viewfinder_pan = 1.75
+# Zoomed out past the viewfinder there are two stages: Freeform (no frame,
+# windows still take input) and, below this zoom, Overview (windows only
+# move, resize at their edges and Shift-select; a click frames one). Given
+# for a 60% viewfinder and moved with it, like the touchpad stages.
+interact_min = 0.3
 
 [keybindings]
-"mod+v" = "viewfinder toggle"
-# The mod key tapped by itself: zoom all the way out over the whole table;
-# tap again to go back into the shot you left.
+# The viewfinder: in and out of the tiled shot (also the right/middle click
+# and the mouse wheel).
+"mod+z" = "viewfinder toggle"
+# The mod key tapped by itself: from a shot or the viewfinder, zoom all the
+# way out over the whole table; from Freeform/Overview, zoom into the shot
+# nearest the pointer. Tap again with nothing done in between to go back to
+# exactly where you were.
 "mod" = "zoom-to-fit"
-# Sway-style tiling over a locked shot (the viewfinder at full size); outside
-# one the same keys fall back to focus-nearest / move-to-snap / grow-window.
+
+# Sway's default bindings, for a tiled shot (the viewfinder at full size,
+# where the shot is a real tiling layout until you zoom out). Outside one,
+# focus / move / resize fall back to focus-nearest / move-to-snap /
+# grow-window. Sway's tabbed and stacking layouts and the scratchpad are not
+# there: a tiled shot is one split layout, and the table is the scratchpad.
+"mod+shift+q" = "close-window"
+"mod+d" = "spawn gapplication action org.pancake.Dock launcher || pancake-dock --launcher"
+"mod+shift+c" = "reload-config"
+# Sway asks before exiting; here the bar's power menu does.
+"mod+shift+e" = "spawn gapplication action org.pancake.Bar open \"'power'\""
+# Focus and move (moving swaps with the tile that way).
 "mod+h" = "tile-focus left"
 "mod+j" = "tile-focus down"
 "mod+k" = "tile-focus up"
@@ -67,36 +86,58 @@ viewfinder_pan = 1.75
 "mod+shift+down" = "tile-swap down"
 "mod+shift+up" = "tile-swap up"
 "mod+shift+right" = "tile-swap right"
-"mod+ctrl+h" = "tile-resize left"
-"mod+ctrl+j" = "tile-resize down"
-"mod+ctrl+k" = "tile-resize up"
-"mod+ctrl+l" = "tile-resize right"
+# Layout: the next window opened beside the focused tile goes side by side
+# (splith) or below it (splitv); mod+e turns the focused tile's split.
+"mod+b" = "tile-split horizontal"
+"mod+v" = "tile-split vertical"
+"mod+e" = "tile-split toggle"
+"mod+f" = "toggle-fullscreen"
 "mod+shift+space" = "tile-float"
-# One big table: frames saved by number instead of workspaces.
+"mod+space" = "tile-focus-toggle"
+# Resize mode: h/j/k/l or the arrows shrink width, grow height, shrink
+# height, grow width; Return or Escape leaves (the bar shows "resize").
+"mod+r" = "tile-resize-mode"
+
+# Workspaces are saved frames on the one big table: mod+N goes to frame N
+# and mod+shift+N sends the focused window there. A number not saved yet is
+# made in the nearest empty screen, as Sway makes a new workspace.
 "mod+1" = "frame-go 1"
-"mod+shift+1" = "frame-save 1"
 "mod+2" = "frame-go 2"
-"mod+shift+2" = "frame-save 2"
 "mod+3" = "frame-go 3"
-"mod+shift+3" = "frame-save 3"
 "mod+4" = "frame-go 4"
-"mod+shift+4" = "frame-save 4"
 "mod+5" = "frame-go 5"
-"mod+shift+5" = "frame-save 5"
 "mod+6" = "frame-go 6"
-"mod+shift+6" = "frame-save 6"
 "mod+7" = "frame-go 7"
-"mod+shift+7" = "frame-save 7"
 "mod+8" = "frame-go 8"
-"mod+shift+8" = "frame-save 8"
 "mod+9" = "frame-go 9"
-"mod+shift+9" = "frame-save 9"
+"mod+0" = "frame-go 10"
+"mod+shift+1" = "move-to-frame 1"
+"mod+shift+2" = "move-to-frame 2"
+"mod+shift+3" = "move-to-frame 3"
+"mod+shift+4" = "move-to-frame 4"
+"mod+shift+5" = "move-to-frame 5"
+"mod+shift+6" = "move-to-frame 6"
+"mod+shift+7" = "move-to-frame 7"
+"mod+shift+8" = "move-to-frame 8"
+"mod+shift+9" = "move-to-frame 9"
+"mod+shift+0" = "move-to-frame 10"
+# Save the current frame under a number (moves it if it had another).
+"mod+ctrl+1" = "frame-save 1"
+"mod+ctrl+2" = "frame-save 2"
+"mod+ctrl+3" = "frame-save 3"
+"mod+ctrl+4" = "frame-save 4"
+"mod+ctrl+5" = "frame-save 5"
+"mod+ctrl+6" = "frame-save 6"
+"mod+ctrl+7" = "frame-save 7"
+"mod+ctrl+8" = "frame-save 8"
+"mod+ctrl+9" = "frame-save 9"
 "mod+shift+equal" = "frame-save"
 "mod+shift+minus" = "frame-forget"
 
 # The launcher: type part of an app's name, Enter opens it (the dock's
 # Show Apps button has the full grid). Through the running dock's action, so
-# no Python starts per press; falls back to starting the dock.
+# no Python starts per press; falls back to starting the dock. Also on
+# mod+d, Sway's menu key.
 "mod+a" = "spawn gapplication action org.pancake.Dock launcher || pancake-dock --launcher"
 
 # Media keys go through the bar, which shows the level on screen (falling back

@@ -84,11 +84,11 @@ stdenv.mkDerivation {
     ln -s ${bar}/bin/pancake-bar $out/bin/pancake-bar
     install -Dm644 session/swaylock.conf $share/swaylock.conf
     install -Dm644 session/dunstrc $share/dunstrc
-    for t in pancake-lock pancake-idle pancake-screenshot; do
+    for t in pancake-lock pancake-idle pancake-screenshot pancake-presence; do
       install -Dm755 session/$t $out/bin/$t
       # swaylock comes from the system (it needs security.pam.services.swaylock)
       wrapProgram $out/bin/$t --set-default PANCAKE_SHARE $share \
-        --prefix PATH : $out/bin:${lib.makeBinPath [ swayidle wlopm grim slurp wl-clipboard libnotify xdg-user-dirs xdg-utils procps driftwm ]} \
+        --prefix PATH : $out/bin:${lib.makeBinPath [ python3 swayidle wlopm grim slurp wl-clipboard libnotify xdg-user-dirs xdg-utils procps driftwm ]} \
         --suffix PATH : ${lib.makeBinPath [ swaylock ]}
     done
     ln -s ${dock}/bin/pancake-dock $out/bin/pancake-dock
@@ -105,6 +105,7 @@ stdenv.mkDerivation {
     if [ -e "\''${XDG_CONFIG_HOME:-\$HOME/.config}/dunst/dunstrc" ]; then dunst &
     else dunst -conf $share/dunstrc & fi
     pancake-idle &
+    pancake-presence &
     gnome-keyring-daemon --start --components=secrets >/dev/null 2>&1 &
     EOF
     chmod 755 $out/bin/pancake-autostart

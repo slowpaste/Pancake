@@ -2,12 +2,21 @@
 # Idle handling: lock after 5 minutes, screens off after 10 (any input wakes
 # them), lock before suspend and on `loginctl lock-session`. Apps that inhibit
 # idle (video players, browsers playing video) hold all of it off.
+# With a presence sensor (pancake-presence) walking away locks instead, so
+# these become a long fallback: 30 minutes, screens off a minute later.
 #   PANCAKE_LOCK_AFTER / PANCAKE_SCREEN_OFF_AFTER  seconds, 0 = never
 command -v swayidle >/dev/null || { echo "pancake-idle: swayidle not installed" >&2; exit 1; }
 lock="pancake-lock"
 command -v pancake-lock >/dev/null || lock="$(dirname "$0")/pancake-lock"
-lock_after=${PANCAKE_LOCK_AFTER:-300}
-off_after=${PANCAKE_SCREEN_OFF_AFTER:-600}
+presence="pancake-presence"
+command -v pancake-presence >/dev/null || presence="$(dirname "$0")/pancake-presence"
+if "$presence" --check 2>/dev/null; then
+	lock_after=${PANCAKE_LOCK_AFTER:-1800}
+	off_after=${PANCAKE_SCREEN_OFF_AFTER:-1860}
+else
+	lock_after=${PANCAKE_LOCK_AFTER:-300}
+	off_after=${PANCAKE_SCREEN_OFF_AFTER:-600}
+fi
 set -- -w before-sleep "$lock" lock "$lock"
 [ "$lock_after" -gt 0 ] && set -- "$@" timeout "$lock_after" "$lock"
 [ "$off_after" -gt 0 ] && command -v wlopm >/dev/null &&

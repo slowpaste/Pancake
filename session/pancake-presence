@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Presence for Pancake: the laptop's human-presence sensor locks the screen when you
+walk away and wakes the screens when you come back. Two ways to read it (both need
+hid-sensor-custom; see presence/install-presence-driver.sh):
+
+  - hub: a sensor-hub sensor that reports the standard HID "human presence" field
+    (usage 0x2004b1, distance 0x2004b2), read from hid-sensor-custom's sysfs. The
+    X1 Nano's radar (Novelda X4) shows up this way as "XtMin Sensor"; its udev rule
+    switches the sensors on (enable_sensor).
+  - iio: the IIO device "prox" that hid-sensor-prox makes for sensors the kernel
+    knows (Lenovo's ST time-of-flight LISS sensor).
+
+  - Away for PANCAKE_AWAY_LOCK seconds (20): lock (`loginctl lock-session`, which
+    pancake-idle turns into pancake-lock), then screens off after PANCAKE_AWAY_OFF
+    more (20), if wlopm is there.
+  - Back: screens on, so the lock screen (and face unlock) is ready.
+  - Nothing happens until the sensor has seen you once, so a sensor that reads
+    "nobody" all the time never locks you out of a working session.
+  - Auto-lock can be switched off from the bar (Presence tile); the choice is kept in
+    $XDG_STATE_HOME/pancake/presence ("off" = no auto-lock). Screens still wake.
+  - The current state goes to $XDG_RUNTIME_DIR/pancake-presence.json for the bar:
+    {"present": bool, "since": unix time, "auto_lock": bool, "distance": mm|null}
+
+  pancake-presence            run (from the session autostart; waits for a sensor)
+  pancake-presence --check    exit 0 if a presence sensor is there
+  pancake-presence --watch    print what the sensor reads, for checking it
+"""
+
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+POLL_S = 0.5
+AWAY_LOCK = float(os.environ.get("PANCAKE_AWAY_LOCK", 20))
+AWAY_OFF = float(os.environ.get("PANCAKE_AWAY_OFF", 20))
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "pancake")
+SETTING = os.path.join(STATE_DIR, "presence")
+STATUS = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "pancake-presence.json")
+
+
+HUB = "/sys/bus/platform/devices"
+PRESENCE, DISTANCE = "2004b1", "2004b2"
+
+
+def read_file(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def read(path):
+    try:
+        return float(read_file(path))
+    except (TypeError, ValueError):
+        return None
+
+
+def hub_string(d, usage):
+    """A sensor-hub property (model 200306, manufacturer 200305) as text."""
+    for g in glob.glob(os.path.join(d, f"feature-*-{usage}")):
+        raw = read_file(os.path.join(g, os.path.basename(g) + "-value")) or ""
+        try:
+            return bytes(int(x) for x in raw.split() if 0 < int(x) < 256).decode(errors="replace")
+        except ValueError:
+            return ""
+    return ""
+
+
+def hub_field(d, usage):
+    """Path of an input field's value file, or None."""
+    for g in glob.glob(os.path.join(d, f"input-*-{usage}")):
+        return os.path.join(g, os.path.basename(g) + "-value")
+    return None
+
+
+class Sensor:
+    def __init__(self, kind, where, presence, distance, label):
+        self.kind, self.where, self.label = kind, where, label
+        self.presence_path, self.distance_path = presence, distance
+
+    def presence(self):
+        return read(self.presence_path)
+
+    def distance(self):
+        return read(self.distance_path) if self.distance_path else None
+
+    def enabled(self):
+        return self.kind != "hub" or read_file(os.path.join(self.where, "enable_sensor")) == "1"
+
+
+def sensor():
+    """The presence sensor, or None. PANCAKE_PRESENCE_SENSOR points at a directory laid
+    out like the IIO device (for tests)."""
+    if os.environ.get("PANCAKE_PRESENCE_SENSOR"):
+        dirs = [os.environ["PANCAKE_PRESENCE_SENSOR"]]
+    else:
+        for d in sorted(glob.glob(os.path.join(HUB, "HID-SENSOR-2000e1.*"))):
+            p = hub_field(d, PRESENCE)
+            if p:
+                label = f"{hub_string(d, '200305')} {hub_string(d, '200306')}".strip()
+                return Sensor("hub", d, p, hub_field(d, DISTANCE), label or os.path.basename(d))
+        dirs = sorted(glob.glob("/sys/bus/iio/devices/iio:device*"))
+    for d in dirs:
+        if read_file(os.path.join(d, "name")) == "prox" and os.path.exists(os.path.join(d, "in_proximity0_raw")):
+            return Sensor("iio", d, os.path.join(d, "in_proximity0_raw"),
+                          os.path.join(d, "in_proximity1_raw"), "prox")
+    return None
+
+
+def auto_lock_on():
+    try:
+        with open(SETTING) as f:
+            return f.read().strip() != "off"
+    except OSError:
+        return True
+
+
+def publish(state):
+    tmp = STATUS + ".tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(state, f)
+        os.replace(tmp, STATUS)
+    except OSError:
+        pass
+
+
+def screens(on):
+    if shutil.which("wlopm"):
+        subprocess.run(["wlopm", "--on" if on else "--off", "*"], check=False)
+
+
+def lock():
+    subprocess.run(["loginctl", "lock-session"], check=False)
+
+
+def watch(sen):
+    """Print the presence sensor and, for hub sensors, every numeric input of the
+    custom sensors, so a walk away and back shows which field follows you."""
+    print(f"{sen.kind}: {sen.label} ({sen.where})" + ("" if sen.enabled() else
+          "  [switched off: enable_sensor is 0, see install-presence-driver.sh]"))
+    fields = []
+    if sen.kind == "hub":
+        for d in sorted(glob.glob(os.path.join(HUB, "HID-SENSOR-2000e1.*"))):
+            if hub_string(d, "200305").startswith("INTEL"):
+                continue
+            n = os.path.basename(d).split(".")[1]
+            for g in sorted(glob.glob(os.path.join(d, "input-*"))):
+                usage = os.path.basename(g).rsplit("-", 1)[1]
+                if usage in ("200201", "200202", "200529", "20052b", "20055e", "20055f"):
+                    continue      # sensor state, event, timestamps
+                fields.append((f"{n}:{usage}", os.path.join(g, os.path.basename(g) + "-value")))
+        print("columns = sensor:usage (" + ", ".join(
+            f"{os.path.basename(d).split('.')[1]}={hub_string(d, '200306')}"
+            for d in sorted(glob.glob(os.path.join(HUB, "HID-SENSOR-2000e1.*")))) + ")")
+    while True:
+        vals = [f"present={sen.presence()}", f"distance={sen.distance()}"]
+        vals += [f"{k}={read_file(p)}" for k, p in fields]
+        print(time.strftime("%H:%M:%S"), "  ".join(vals), flush=True)
+        time.sleep(POLL_S)
+
+
+def main():
+    d = sensor()
+    if "--check" in sys.argv:
+        return 0 if d and d.enabled() else 1
+    if "--watch" in sys.argv:
+        if d is None:
+            print("no presence sensor (see presence/install-presence-driver.sh)", file=sys.stderr)
+            return 1
+        watch(d)
+        return 0
+    while d is None or not d.enabled():
+        # no sensor (yet): the driver may be loaded later; check now and then
+        time.sleep(30)
+        d = sensor()
+
+    present = None          # last reading
+    since = time.time()     # when it last changed
+    seen = False            # the sensor has seen someone since we started
+    locked = False          # we locked for this absence
+    off = False             # we turned the screens off for this absence
+    misses = 0
+    while True:
+        raw = d.presence()
+        if raw is None:
+            # the device went (driver unloaded, suspend): wait for it to come back
+            misses += 1
+            if misses > 20:
+                d = sensor() or d
+            time.sleep(2)
+            continue
+        misses = 0
+        now = time.time()
+        here = raw > 0
+        if here != present:
+            present, since = here, now
+            if here:
+                seen = True
+                if off:
+                    screens(True)
+                locked = off = False
+        auto = auto_lock_on()
+        if not here and seen and auto:
+            away = now - since
+            if not locked and away >= AWAY_LOCK:
+                lock()
+                locked = True
+            if locked and not off and away >= AWAY_LOCK + AWAY_OFF:
+                screens(False)
+                off = True
+        publish({"present": here, "since": since, "auto_lock": auto,
+                 "distance": d.distance()})
+        time.sleep(POLL_S)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(0)

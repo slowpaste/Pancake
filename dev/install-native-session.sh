@@ -16,6 +16,7 @@ DW=$P/../driftwm
 if [ "${1-}" = --remove ]; then
 	sudo rm -f /usr/local/bin/driftwm /usr/local/bin/driftwm-session /usr/local/bin/pancake-status /usr/local/bin/pancake-bar /usr/local/bin/pancake-dock \
 		/usr/local/bin/pancake-lock /usr/local/bin/pancake-idle /usr/local/bin/pancake-screenshot \
+		/usr/local/bin/pancake-presence /usr/local/bin/pancake-mic-settings \
 		/usr/local/bin/pancake-autostart /usr/share/wayland-sessions/pancake.desktop \
 		/etc/systemd/user/driftwm.service /etc/systemd/user/driftwm-shutdown.target
 	sudo rm -rf /usr/local/share/pancake /usr/local/lib/pancake
@@ -32,7 +33,8 @@ rpm -q $PKGS >/dev/null 2>&1 || sudo dnf install -y $PKGS
 sudo install -Dm755 "$DW/target/release/driftwm" /usr/local/bin/driftwm
 sudo install -Dm755 "$DW/resources/driftwm-session" /usr/local/bin/driftwm-session
 sudo install -Dm755 "$P/bar/pancake-bar" /usr/local/bin/pancake-bar
-for t in pancake-lock pancake-idle pancake-screenshot; do
+sudo install -Dm755 "$P/bar/pancake-mic-settings" /usr/local/bin/pancake-mic-settings
+for t in pancake-lock pancake-idle pancake-screenshot pancake-presence; do
 	sudo install -Dm755 "$P/session/$t" "/usr/local/bin/$t"
 done
 sudo install -Dm644 "$P/session/swaylock.conf" /usr/local/share/pancake/swaylock.conf

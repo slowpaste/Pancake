@@ -14,7 +14,8 @@ install -Dm755 "$BIN" "$D/usr/local/bin/driftwm"
 install -Dm755 "$DW/resources/driftwm-session" "$D/usr/local/bin/driftwm-session"
 install -Dm755 "$HERE/pancake-autostart" "$D/usr/local/bin/pancake-autostart"
 install -Dm755 "$P/bar/pancake-bar" "$D/usr/local/bin/pancake-bar"
-for t in pancake-lock pancake-idle pancake-screenshot; do
+install -Dm755 "$P/bar/pancake-mic-settings" "$D/usr/local/bin/pancake-mic-settings"
+for t in pancake-lock pancake-idle pancake-screenshot pancake-presence; do
 	install -Dm755 "$P/session/$t" "$D/usr/local/bin/$t"
 done
 install -Dm644 "$P/session/swaylock.conf" "$D/usr/local/share/pancake/swaylock.conf"
