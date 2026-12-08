@@ -26,7 +26,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {Stage, mapBelow, freeformZoom, rescale, settleStage, smoothstep, selectShot, tileInView,
-    leastMotionFrame, swipeNext, reverses, SWIPE_MIN} from './core.js';
+    leastMotionFrame, swipeNext, reverses, SWIPE_MIN, shotNear, assist, releaseLanding} from './core.js';
 
 /** Tiles' gap and the inset from the frame's edge, as driftwm's defaults. */
 const GAP = 8;
@@ -48,6 +48,14 @@ const SWIPE_FOLLOW = 0.45;
 const SWIPE_LEASH = 0.6;
 /** Most swipes a locked shot remembers having come by, to go back along. */
 const MAX_TRAIL = 32;
+/** Viewfinder pans move this many times the finger travel (driftwm's `[zoom] viewfinder_pan`). */
+const VIEWFINDER_PAN = 1.75;
+/** Pan samples this recent give a released pan its speed. */
+const VELOCITY_WINDOW_MS = 80;
+/** The frame moves this share of its width before the aim target is looked for again. */
+const REAIM = 1 / 40;
+/** A free coast travels this many seconds' worth of its launch speed. */
+const COAST_S = 0.3;
 /** How long a rect sent to a client stands in for its own (see `_rectOf`). */
 const PLACED_MS = 600;
 
@@ -64,6 +72,11 @@ const DBUS_XML = `
     <method name="Swipe">
       <arg type="d" name="dx" direction="in"/>
       <arg type="d" name="dy" direction="in"/>
+    </method>
+    <method name="Fling">
+      <arg type="d" name="dx" direction="in"/>
+      <arg type="d" name="dy" direction="in"/>
+      <arg type="d" name="ms" direction="in"/>
     </method>
     <method name="Click">
       <arg type="d" name="x" direction="in"/>
@@ -91,6 +104,8 @@ export default class PancakeExtension extends Extension {
         // {windows: Set<MetaWindow>, center, frame, trail: [{from: [MetaWindow], frame, dir}]}
         this._lock = null;
         this._swipe = null; // finger travel of a swipe over a locked shot
+        this._vpan = null; // a pan of the viewfinder's frame: {from, samples}
+        this._aim = null; // the aim target last found: {at, n, target}
         this._homes = new Map(); // MetaWindow -> {x, y, w, h}
         this._placed = new Map(); // MetaWindow -> {r, until}: sent, not yet committed
         this._pinch = null;
@@ -428,6 +443,20 @@ export default class PancakeExtension extends Extension {
         return {...p.r};
     }
 
+    /**
+     * The smallest frame `w`'s client accepts: a tile smaller than that
+     * would spill under its neighbour (the tiler moves split lines just
+     * enough for both sides' minimums).
+     */
+    _minOf(w) {
+        const [known, mw, mh] = w.get_min_size();
+        if (!known || (mw <= 0 && mh <= 0))
+            return {w: 0, h: 0};
+        const f = w.get_frame_rect();
+        const c = w.frame_rect_to_client_rect(f);
+        return {w: Math.max(0, mw + f.width - c.width), h: Math.max(0, mh + f.height - c.height)};
+    }
+
     /** Move and resize `w` to `r` (rounded), remembered until the client takes it. */
     _place(w, r) {
         const q = {x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.w), h: Math.round(r.h)};
@@ -450,7 +479,8 @@ export default class PancakeExtension extends Extension {
     _frameFor(shot) {
         const wa = this._workArea();
         const strays = this._table().filter(t => !shot.some(s => s.w === t.w)).map(t => t.r);
-        return leastMotionFrame(shot.map(s => s.r), [], strays, {w: wa.w, h: wa.h}, INSET, GAP);
+        return leastMotionFrame(shot.map(s => s.r), shot.map(s => this._minOf(s.w)), strays,
+            {w: wa.w, h: wa.h}, INSET, GAP);
     }
 
     /**
@@ -470,7 +500,7 @@ export default class PancakeExtension extends Extension {
         frame = {...frame, x: frame.x + dx, y: frame.y + dy};
         this._shiftTrail(trail, dx, dy);
         shot = pick();
-        const tiles = tileInView(shot.map(s => s.r), [], frame, INSET, GAP);
+        const tiles = tileInView(shot.map(s => s.r), shot.map(s => this._minOf(s.w)), frame, INSET, GAP);
         shot.forEach(({w, r}, i) => {
             if (!this._homes.has(w))
                 this._homes.set(w, {...r});
@@ -577,11 +607,13 @@ export default class PancakeExtension extends Extension {
             if (phase === P.BEGIN) {
                 this._takeGrab();
                 this._swipe = this._lock ? {x: 0, y: 0} : null;
+                this._vpan = null;
             } else if (phase === P.UPDATE) {
-                this._pan(dx, dy);
+                this._pan(dx, dy, event.get_time());
             } else {
                 this._dropGrab();
                 this._swipeEnd(phase === P.CANCEL);
+                this._viewfinderRelease(event.get_time());
             }
         }
         return Clutter.EVENT_STOP;
@@ -635,6 +667,8 @@ export default class PancakeExtension extends Extension {
         this._dropGrab();
         if (this._swipe)
             this._swipeEnd(true);
+        if (this._vpan)
+            this._viewfinderRelease(this._now());
     }
 
     _pinchBegin() {
@@ -670,9 +704,13 @@ export default class PancakeExtension extends Extension {
         this._goStage(settleStage(start, this._zoom, this._vf, this._interactMin));
     }
 
-    _pan(dx, dy) {
+    _pan(dx, dy, time = this._now()) {
         if (this._lock) {
             this._swipeLead(dx, dy);
+            return;
+        }
+        if (this._frameUp) {
+            this._viewfinderPan(dx, dy, time);
             return;
         }
         const z = this._zoom;
@@ -680,6 +718,83 @@ export default class PancakeExtension extends Extension {
         if (this._target)
             this._target.center = {x: this._target.center.x - dx / z, y: this._target.center.y - dy / z};
         this._apply();
+    }
+
+    _now() {
+        return Math.round(GLib.get_monotonic_time() / 1000);
+    }
+
+    /** The viewfinder's frame on the table: one screen, centred in the view. */
+    _frameRect() {
+        const wa = this._workArea();
+        return {x: this._center.x - wa.w / 2, y: this._center.y - wa.h / 2, w: wa.w, h: wa.h};
+    }
+
+    /**
+     * A three-finger pan in the viewfinder stage: the frame moves
+     * `VIEWFINDER_PAN` × the fingers, reshaped by the aim assist (friction
+     * near a snug shot, a pull toward it; pancake-core's `assist`), and the
+     * motion is sampled for the release.
+     */
+    _viewfinderPan(dx, dy, time) {
+        this._vpan ??= {from: this._frameRect(), samples: []};
+        const z = this._zoom;
+        const input = {x: -dx * VIEWFINDER_PAN / z, y: -dy * VIEWFINDER_PAN / z};
+        const frame = this._frameRect();
+        const d = assist(input, this._aimOffset(frame), frame.w);
+        this._target = null;
+        this._center = {x: this._center.x + d.x, y: this._center.y + d.y};
+        const samples = this._vpan.samples;
+        samples.push({t: time, x: d.x, y: d.y});
+        while (samples.length > 0 && time - samples[0].t > VELOCITY_WINDOW_MS)
+            samples.shift();
+        this._apply();
+    }
+
+    /** Offset from `frame` to the aim target (cached until the frame moves a little). */
+    _aimOffset(frame) {
+        const table = this._table();
+        const c = {x: frame.x + frame.w / 2, y: frame.y + frame.h / 2};
+        const a = this._aim;
+        if (!a || a.n !== table.length || Math.hypot(c.x - a.at.x, c.y - a.at.y) >= REAIM * frame.w) {
+            const off = shotNear(frame, table.map(t => t.r), table.map(t => this._minOf(t.w)), INSET, GAP);
+            this._aim = {at: c, n: table.length, target: off && {x: c.x + off.x, y: c.y + off.y}};
+        }
+        const t = this._aim.target;
+        return t ? {x: t.x - c.x, y: t.y - c.y} : null;
+    }
+
+    /**
+     * The pan of the frame ended: fingers brought to a stop leave it where
+     * it was put; otherwise it lands on the shot it was heading for, or
+     * settles onto one close by, or coasts on (pancake-core's
+     * `release_landing`; a pan that left a shot never lands back on it).
+     */
+    _viewfinderRelease(time) {
+        const vp = this._vpan;
+        this._vpan = null;
+        if (!vp || !this._frameUp || this._lock)
+            return;
+        const samples = vp.samples.filter(s => time - s.t <= VELOCITY_WINDOW_MS);
+        let v = {x: 0, y: 0};
+        const ms = samples.length >= 2 ? samples[samples.length - 1].t - samples[0].t : 0;
+        if (ms > 0) {
+            const sum = samples.reduce((a, s) => ({x: a.x + s.x, y: a.y + s.y}), {x: 0, y: 0});
+            v = {x: sum.x / ms * 1000, y: sum.y / ms * 1000};
+        }
+        const rest = {x: v.x * COAST_S, y: v.y * COAST_S};
+        const table = this._table();
+        const frame = this._frameRect();
+        const l = releaseLanding(frame, v, rest, vp.from, table.map(t => t.r),
+            table.map(t => this._minOf(t.w)), INSET, GAP);
+        if (l?.stay)
+            return;
+        if (l?.target) {
+            const t = l.target;
+            this._flyTo({x: t.x + t.w / 2, y: t.y + t.h / 2}, this._zoom);
+        } else if (v.x !== 0 || v.y !== 0) {
+            this._flyTo({x: this._center.x + rest.x, y: this._center.y + rest.y}, this._zoom);
+        }
     }
 
     /**
@@ -921,12 +1036,26 @@ export default class PancakeExtension extends Extension {
             },
             // One whole three-finger swipe: over a locked shot it goes to
             // the next shot that way.
+            // In the viewfinder its samples carry one time: the fingers
+            // stopped before lifting, so the frame stays where it is put.
             Swipe(dx, dy) {
                 self._swipe = self._lock ? {x: 0, y: 0} : null;
-                const n = 10;
+                self._vpan = null;
+                const n = 10, now = self._now();
                 for (let i = 0; i < n; i++)
-                    self._pan(dx / n, dy / n);
+                    self._pan(dx / n, dy / n, now);
                 self._swipeEnd(false);
+                self._viewfinderRelease(now);
+            },
+            // A swipe at speed, over `ms`, lifted while still moving.
+            Fling(dx, dy, ms) {
+                self._swipe = self._lock ? {x: 0, y: 0} : null;
+                self._vpan = null;
+                const n = 10, end = self._now();
+                for (let i = 1; i <= n; i++)
+                    self._pan(dx / n, dy / n, end - ms + ms * i / n);
+                self._swipeEnd(false);
+                self._viewfinderRelease(end);
             },
             // Test-only (PANCAKE_TEST=1): synthetic clicks and screenshots.
             Click(x, y) {

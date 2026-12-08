@@ -7,7 +7,9 @@
 use std::cell::RefCell;
 
 use pancake_core::SnapRect;
+use pancake_core::aim_assist::{PAN_STRENGTH, assist};
 use pancake_core::framing::{least_motion_frame, tile_in_view};
+use pancake_core::landing::{Landing, release_landing, shot_near_where};
 use pancake_core::pancake::select_shot;
 use pancake_core::shot_nav::{
     SwipeTo, TouchStage, freeform_zoom, map_below, rescale, reverses, settle_stage, swipe_next,
@@ -100,6 +102,38 @@ fn stage_name(s: TouchStage) -> &'static str {
     }
 }
 
+/// Frames a shot as it tiles: the windows a frame takes, in the screen-sized
+/// frame where tiling (with clients' minimum sizes) moves them least, clear
+/// of the others.
+fn framer<'a>(
+    rs: &'a [SnapRect],
+    mins: &'a [(f64, f64)],
+    inset: f64,
+    gap: f64,
+) -> impl Fn(&SnapRect) -> SnapRect + 'a {
+    move |target: &SnapRect| {
+        let set = select_shot(target, rs);
+        if set.is_empty() {
+            return *target;
+        }
+        let picked: Vec<SnapRect> = set.iter().map(|&i| rs[i]).collect();
+        let picked_mins: Vec<(f64, f64)> =
+            set.iter().map(|&i| mins.get(i).copied().unwrap_or((0.0, 0.0))).collect();
+        let strays: Vec<SnapRect> =
+            (0..rs.len()).filter(|i| !set.contains(i)).map(|i| rs[i]).collect();
+        let size = (target.x_high - target.x_low, target.y_high - target.y_low);
+        least_motion_frame(&picked, &strays, size, inset, |view| {
+            tile_in_view(&picked, &picked_mins, view, inset, gap)
+        })
+        .unwrap_or(*target)
+    }
+}
+
+fn pair(v: &Value, k: &str) -> R<(f64, f64)> {
+    let p = v.get(k).ok_or_else(|| format!("missing `{k}`"))?;
+    Ok((num(p, "x")?, num(p, "y")?))
+}
+
 fn call(req: &Value) -> R<Value> {
     let op = req.get("op").and_then(Value::as_str).ok_or("missing `op`")?;
     Ok(match op {
@@ -145,6 +179,48 @@ fn call(req: &Value) -> R<Value> {
                 Some(SwipeTo::Shot(s)) => json!({ "shot": s.set, "frame": out(&s.frame) }),
                 Some(SwipeTo::Empty(f)) => json!({ "empty": out(&f) }),
                 None => Value::Null,
+            }
+        }
+        "shot_near" => {
+            let frame = rect(req.get("frame").ok_or("missing `frame`")?)?;
+            let rs = rects(req, "rects")?;
+            let mins = sizes(req, "mins")?;
+            let (inset, gap) = (num(req, "inset")?, num(req, "gap")?);
+            let d = shot_near_where(&frame, &rs, gap, inset, &[], framer(&rs, &mins, inset, gap), |_| true);
+            d.map(|d| json!({ "x": d.0, "y": d.1 })).unwrap_or(Value::Null)
+        }
+        "assist" => {
+            let to = match req.get("to") {
+                Some(Value::Null) | None => None,
+                Some(_) => Some(pair(req, "to")?),
+            };
+            let d = assist(pair(req, "input")?, to, num(req, "w")?, PAN_STRENGTH);
+            json!({ "x": d.0, "y": d.1 })
+        }
+        "release_landing" => {
+            let frame = rect(req.get("frame").ok_or("missing `frame`")?)?;
+            let rs = rects(req, "rects")?;
+            let mins = sizes(req, "mins")?;
+            let (inset, gap) = (num(req, "inset")?, num(req, "gap")?);
+            let from = match req.get("from") {
+                Some(Value::Null) | None => None,
+                Some(f) => Some(rect(f)?),
+            };
+            let l = release_landing(
+                &frame,
+                pair(req, "velocity")?,
+                pair(req, "rest")?,
+                from,
+                &rs,
+                gap,
+                inset,
+                &[],
+                framer(&rs, &mins, inset, gap),
+            );
+            match l {
+                Landing::Stay => json!({ "stay": true }),
+                Landing::Free => Value::Null,
+                Landing::Onto { target, coast } => json!({ "target": out(&target), "coast": coast }),
             }
         }
         "reverses" => {

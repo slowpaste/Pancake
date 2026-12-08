@@ -76,6 +76,22 @@ export const reverses = (prev, dir) => call('reverses', {prev, dir});
 /** Finger travel (screen px) below which a swipe over a shot is no swipe. */
 export const SWIPE_MIN = 30;
 
+/**
+ * The best place near `frame` for the viewfinder (a snug shot, or the empty
+ * screen beside one), as the offset {x, y} to it, or null.
+ */
+export const shotNear = (frame, rects, mins, inset, gap) =>
+    call('shot_near', {frame, rects, mins, inset, gap});
+/** The frame's motion for the user's `input` ({x, y}) with the target `to` (offset or null). */
+export const assist = (input, to, w) => call('assist', {input, to, w});
+/**
+ * Where a pan of the frame released at `velocity` lands (`rest`: where its
+ * coast would stop, `from`: where the pan began): `{stay: true}`,
+ * `{target, coast}` or null (nothing near: coast freely).
+ */
+export const releaseLanding = (frame, velocity, rest, from, rects, mins, inset, gap) =>
+    call('release_landing', {frame, velocity, rest, from, rects, mins, inset, gap});
+
 export function smoothstep(x) {
     const t = Math.min(1, Math.max(0, x));
     return t * t * (3 - 2 * t);

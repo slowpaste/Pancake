@@ -340,6 +340,14 @@ Zones are only for a realistic test layout; the magnet ignores them.
   `_place` / `_rectOf`: a rect sent to a client stands in for its own
   until committed (≤ 600 ms), else a re-base right after a release moved
   windows from their stale tiled rects. `gnome/test/scenario-swipe.sh`.
+  Viewfinder landing shared too (2026-12-07): pancake-core `landing.rs`
+  (`shot_near_where` with a `framed` closure, `release_landing` →
+  Stay / Onto{target, coast} / Free; FLING_MIN, SETTLE_REACH, STOPPED,
+  LEAVE_AFTER, ON_SHOT live there), used by driftwm's aim.rs and
+  touch_stages and by the extension (`_viewfinderPan` with `assist`,
+  `_viewfinderRelease`; GNOME has no coast physics: a free coast flies to
+  v × 0.3 s). Client min sizes on GNOME: `_minOf`. Scenarios
+  `scenario-minsize.sh`, `scenario-landing.sh`.
   `gnome/test/scenario-session.sh` checks it; GDM greeter compared stock
   vs patched headless (same). Install/undo: `gnome/install-native.sh`,
   `gnome/uninstall-native.sh` (`--user` = extension only; the user part is

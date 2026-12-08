@@ -13,7 +13,7 @@ gnome-text-editor >/dev/null 2>&1 &
 sleep 4
 "$T/pc" HideOverview >/dev/null; sleep 1
 "$T/pc" Pinch 0.62 0 0 >/dev/null; sleep 1.2
-"$T/pc" Swipe 400 150 >/dev/null; sleep 0.6
+"$T/pc" Swipe 230 86 >/dev/null; sleep 0.6
 echo "-- aimed off to the side:"; "$T/state" | head -1
 "$T/pc" Pinch 1.7 0 0 >/dev/null; sleep 2.5
 echo "-- pinched in:"; "$T/state"

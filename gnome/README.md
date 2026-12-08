@@ -29,9 +29,14 @@ moves it least, then tiles it: the stand-in tiler is gone),
 `settle_stage` / `freeform_zoom` / `map_below` / `rescale` (the stage
 rules; `stages.js` is gone), `swipe_next` + `reverses` (shot-to-shot
 swipes over a locked shot: back along the trail, else the best shot that
-way, else the empty screen next door; driftwm uses the same function).
-Not yet: client minimum sizes (passed as none), aim assist and landing in
-the viewfinder, tile memory, tabletop snapping.
+way, else the empty screen next door; driftwm uses the same function),
+clients' minimum sizes (`meta_window_get_min_size`, client → frame size)
+in tiling and framing, and the viewfinder's aim assist (`assist` toward
+`landing::shot_near_where`, pans 1.75× the fingers) with
+`landing::release_landing` on release (fingers stopped = stays put; a
+fling lands on the shot it heads for; a pan that left a shot never falls
+back on it; driftwm uses the same functions). Not yet: saved frames, tile
+memory, tabletop snapping, rings.
 
 ## Pieces
 
@@ -83,7 +88,9 @@ windows while zoomed (mutter places them by real positions), GNOME's own
 Activities overview / workspaces / window switching interplay, multiple
 monitors, aim assist and shot snapping. Shot-to-shot swipes:
 `test/scenario-swipe.sh` (next shot, back, empty screen below, short swipe
-stays).
+stays); minimum sizes: `test/scenario-minsize.sh`; viewfinder landing:
+`test/scenario-landing.sh` (D-Bus `Fling dx dy ms` is a swipe lifted while
+moving; `Swipe` one whose fingers stopped).
 
 ## Test without touching the session
 
