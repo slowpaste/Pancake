@@ -3,7 +3,7 @@
 
 GTK4 + gtk4-layer-shell, one instance (org.pancake.Bar). Replaces waybar.
 
-  left    the mode (map / viewfinder / tiled: click = all the way in/out,
+  left    the stage (overview / freeform / viewfinder / tiled: click = all the way in/out,
           scroll = step) and the saved-frame numbers with "+", whose shared
           minimap opens on hover (click a window there to go to it, a frame's
           empty part to go to that frame)
@@ -18,11 +18,13 @@ NetworkManager (nmcli), BlueZ, UPower, power-profiles-daemon, logind, dunst.
 """
 import ctypes
 import json
+import math
 import os
 import pwd
 import shutil
 import socket
 import sys
+import threading
 import time
 import tomllib
 
@@ -62,6 +64,9 @@ ACCENT = (0.40, 0.64, 1.0)  # driftwm's overlay::ACCENT, so bar and overlays mat
 MAP_W, MAP_H = 360, 200
 MAP_H_MIN, MAP_H_MAX = 120, 260
 HIDE_MS = 350
+LIVE_MS = 33        # minimap open: the table (view, window places) every frame-ish
+THUMB_MS = 250      # and pictures of the windows this often
+THUMB_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "pancake", "minimap")
 POPOVER_GAP = 6  # px between the bar's lower edge and a popover
 
 CSS = """
@@ -84,6 +89,7 @@ window.pancake-bar { background: transparent; }
 .bar .pill.open, .bar .trayitem.open { background: alpha(white, 0.16); }
 .bar .mode label { margin-left: 6px; }
 .bar .mode.tiled { color: @accent; }
+.bar .pill.bindmode { background: @accent; color: #0d1420; font-weight: bold; }
 .bar .frames button {
   border-radius: 99px; padding: 0; margin: 4px 0; min-width: 24px; min-height: 24px;
   font-feature-settings: "tnum"; transition: background 150ms ease-out, color 150ms ease-out;
@@ -151,6 +157,11 @@ popover.traymenu > contents { padding: 6px; border-radius: 12px; }
 .qs .confirm:hover { background: #f05a5f; }
 .qs entry { border-radius: 10px; background: alpha(white, 0.10); color: white; min-height: 34px; }
 .qs .hint { color: alpha(white, 0.55); font-size: 0.9em; font-weight: 400; }
+.qs .micmap { background: alpha(white, 0.04); border-radius: 12px; }
+.qs .micbtn { border-radius: 99px; padding: 5px 8px; font-weight: 400; background: alpha(white, 0.08); }
+.qs .micbtn:hover { background: alpha(white, 0.16); }
+.qs .micbtn.on { background: @accent; color: #0d1420; }
+.qs .micbtn:disabled { color: alpha(white, 0.35); }
 
 .cal calendar { background: transparent; border: none; color: #e8e8ea; padding: 0; }
 .cal calendar > header { border: none; }
@@ -417,6 +428,13 @@ class Compositor:
     def action(self, text):
         return self.request({"Action": text})
 
+    def thumbnail(self, wid, scale, path):
+        """A picture of window `wid` at `scale` px per canvas unit, as a PNG at
+        `path` (the compositor renders it off-screen, ~1-2 ms)."""
+        r = self.request({"Screenshot": {"target": {"Window": {"window": wid}},
+                                         "scale": scale, "path": path}})
+        return bool(r and "Screenshot" in r)
+
     def focus(self, wid):
         # WindowSelector is untagged: a bare id, not {"Id": n}.
         return self.request({"Focus": wid})
@@ -471,13 +489,16 @@ class Popover(Gtk.Popover):
 # ---------------------------------------------------------------- left: mode
 
 MODES = {
-    # viewfinder state: (label, drawing)
-    "off": ("Map", "map"),
-    "overview": ("Viewfinder", "frame"),
+    # Pancake's stage (IPC `state.stage`): (label, drawing)
+    "overview": ("Overview", "overview"),
+    "freeform": ("Freeform", "map"),
+    "viewfinder": ("Viewfinder", "frame"),
     "preview": ("Preview", "tiles"),
     "full": ("Full size", "tiles"),
-    "locked": ("Tiled", "tiles"),
+    "tiled": ("Tiled", "tiles"),
 }
+# An older compositor reports only `state.viewfinder`.
+OLD_STAGE = {"off": "freeform", "overview": "viewfinder", "locked": "tiled"}
 
 
 class ModeButton(Gtk.Button):
@@ -491,7 +512,16 @@ class ModeButton(Gtk.Button):
         self.area.set_content_height(16)
         self.area.set_valign(Gtk.Align.CENTER)
         self.area.set_draw_func(self.draw)
-        self.text = label("")
+        # One stack page per mode name, so the button is always as wide as the
+        # longest name: a change of mode never shifts the numbers beside it
+        # out from under the pointer.
+        self.text = Gtk.Stack()
+        self.text.set_hhomogeneous(True)
+        self.text.set_transition_type(Gtk.StackTransitionType.NONE)
+        for name in dict.fromkeys(["", *(n for n, _ in MODES.values())]):
+            lb = label(name)
+            lb.set_xalign(0)
+            self.text.add_named(lb, name)
         self.set_child(hbox(0, self.area, self.text))
         self.connect("clicked", lambda *_: WM.action("viewfinder toggle"))
         scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL
@@ -506,17 +536,20 @@ class ModeButton(Gtk.Button):
 
     def update(self, state):
         if state is None:
-            self.text.set_text("")
+            self.text.set_visible_child_name("")
             self.set_tooltip_text("Compositor not reachable")
             return
         vf = state.get("viewfinder") or "off"
-        name, kind = MODES.get(vf, (vf, "map"))
+        stage = state.get("stage") or OLD_STAGE.get(vf, vf)
+        name, kind = MODES.get(stage, (stage, "map"))
         zoom = round((state.get("zoom") or 1) * 100)
-        self.text.set_text(name)
+        if self.text.get_child_by_name(name) is None:
+            self.text.add_named(label(name), name)
+        self.text.set_visible_child_name(name)
         self.set_tooltip_text(f"{name} · zoom {zoom}%\nclick: all the way in/out · scroll: step")
         for c in ("tiled",):
             self.remove_css_class(c)
-        if vf in ("locked", "full"):
+        if stage in ("tiled", "full"):
             self.add_css_class("tiled")
         if kind != self.kind:
             self.kind = kind
@@ -542,7 +575,12 @@ class ModeButton(Gtk.Button):
             for x, y, rw, rh in rects:
                 rounded(cr, x, y, rw, rh, 1.2)
                 cr.fill()
-        else:  # map: scattered windows
+        elif self.kind == "overview":  # far out: many small windows, solid
+            for x, y, rw, rh in ((1.5, 2.5, 4.5, 3.5), (7, 2, 3.5, 3), (11.5, 3, 3, 4),
+                                 (2.5, 8, 3.5, 3), (7, 7, 5, 4), (3.5, 12.5, 3, 2), (10, 12, 4, 2.5)):
+                rounded(cr, x, y, rw, rh, 0.8)
+                cr.fill()
+        else:  # freeform: scattered windows
             for x, y, rw, rh in ((1.5, 3, 7, 5), (7.5, 6.5, 7, 5), (3, 10, 5, 3.5)):
                 rounded(cr, x, y, rw, rh, 1.2)
                 cr.stroke()
@@ -623,13 +661,15 @@ class Frames(Gtk.Box):
         self.xf = None
         self.icon_sig = None
         self.fresh = None
+        self.thumbs = {}        # window id -> cairo.ImageSurface
+        self.live_id = 0
+        self.thumb_at = 0.0
+        self.thumb_busy = False
         self.btnbox = hbox(2)
         self.append(self.btnbox)
 
-        motion = Gtk.EventControllerMotion()
-        motion.connect("enter", lambda *_: self.set_in_module(True))
-        motion.connect("leave", lambda *_: self.set_in_module(False))
-        self.add_controller(motion)
+        # Hover is the bar's (`Bar.add_edge_clicks`): the whole top-left corner,
+        # mode button and bar margins included, opens the minimap.
 
         self.pop = Gtk.Popover()
         self.pop.add_css_class("pancake")
@@ -639,6 +679,8 @@ class Frames(Gtk.Box):
         self.pop.set_position(Gtk.PositionType.BOTTOM)
         self.pop.set_offset(0, 4)
         self.pop.set_parent(self)
+        self.pop.connect("map", lambda *_: self.start_live())
+        self.pop.connect("unmap", lambda *_: self.stop_live())
 
         self.area = Gtk.DrawingArea()
         self.area.set_content_width(MAP_W)
@@ -719,9 +761,7 @@ class Frames(Gtk.Box):
             g.connect("pressed", self.on_other_button, name)
             b.add_controller(g)
             b.other_click = lambda n, name=name: self.other_click(n, name)
-            m = Gtk.EventControllerMotion()
-            m.connect("enter", lambda *_a, n=name: self.set_highlight(n))
-            b.add_controller(m)
+            b.frame_name = name
             if name == self.fresh:
                 b.add_css_class("fresh")
                 GLib.timeout_add(900, lambda b=b: b.remove_css_class("fresh") or False)
@@ -768,6 +808,20 @@ class Frames(Gtk.Box):
                 b.remove_css_class("hover")
         self.area.queue_draw()
 
+    def hover_at(self, inside, button):
+        """From the bar: the pointer is (or is not) in the corner area, over
+        `button` (by x, margins included). Numbers and "+" highlight their
+        frame; the mode button highlights none; gaps keep the last one."""
+        if inside != self.in_module:
+            self.set_in_module(inside)
+        if not inside:
+            return
+        name = getattr(button, "frame_name", None)
+        if name is None and button is not None and button.get_parent() is not self.btnbox:
+            name = ""
+        if name is not None and name != self.hl:
+            self.set_highlight(name)
+
     def set_in_module(self, inside):
         self.in_module = inside
         if inside:
@@ -813,6 +867,64 @@ class Frames(Gtk.Box):
         self.hover_win = -1
         self.set_highlight("")
 
+    # ----- live while open
+    def start_live(self):
+        if not self.live_id:
+            self.thumb_at = 0.0
+            self.live_id = GLib.timeout_add(LIVE_MS, self.live_tick)
+
+    def stop_live(self):
+        if self.live_id:
+            GLib.source_remove(self.live_id)
+            self.live_id = 0
+
+    def live_tick(self):
+        """While the minimap shows: the table every tick (the view and windows
+        move as you pan or drag), the windows' pictures every THUMB_MS."""
+        if not self.pop.get_visible():
+            self.live_id = 0
+            return False
+        self.update(WM.frames())
+        now = time.monotonic()
+        if not self.thumb_busy and now - self.thumb_at >= THUMB_MS / 1000 and self.xf:
+            self.thumb_at = now
+            self.thumb_busy = True
+            ids = [w["id"] for w in self.table["windows"]]
+            # A little sharper than the map's scale, for HiDPI and hover.
+            scale = min(0.5, max(0.02, self.xf[0] * max(1, self.get_scale_factor()) * 1.25))
+            threading.Thread(target=self.capture, args=(ids, scale), daemon=True).start()
+        return True
+
+    def capture(self, ids, scale):
+        """Worker thread: render each window to a PNG, then load them on the
+        main loop."""
+        os.makedirs(THUMB_DIR, exist_ok=True)
+        done = []
+        for wid in ids:
+            path = os.path.join(THUMB_DIR, f"{wid}.png")
+            if WM.thumbnail(wid, scale, path):
+                done.append((wid, path))
+        GLib.idle_add(self.load_thumbs, ids, done)
+
+    def load_thumbs(self, ids, done):
+        self.thumb_busy = False
+        thumbs = {}
+        for wid, path in done:
+            try:
+                thumbs[wid] = cairo.ImageSurface.create_from_png(path)
+            except (cairo.Error, OSError):
+                pass
+        for wid in ids:  # keep an older picture when a capture failed this round
+            if wid not in thumbs and wid in self.thumbs:
+                thumbs[wid] = self.thumbs[wid]
+        had = set(self.thumbs)
+        self.thumbs = thumbs
+        if set(thumbs) != had:
+            self.relayout()
+        if self.pop.get_visible():
+            self.area.queue_draw()
+        return False
+
     # ----- minimap
     def relayout(self):
         """Fit the table into the map (its height follows the table's shape)
@@ -839,13 +951,16 @@ class Frames(Gtk.Box):
         self.xf = (s, ox, oy)
 
         sig = (round(s, 4), round(ox), round(oy),
-               tuple((w["app_id"], tuple(round(v) for v in w["rect"])) for w in t["windows"]))
+               tuple((w["app_id"], tuple(round(v) for v in w["rect"]), w["id"] in self.thumbs)
+                     for w in t["windows"]))
         if sig == self.icon_sig:
             return
         self.icon_sig = sig
         while (c := self.icons.get_first_child()) is not None:
             self.icons.remove(c)
         for w in t["windows"]:
+            if w["id"] in self.thumbs:
+                continue  # the window's own picture stands in for its icon
             rx, ry, rw, rh = w["rect"]
             pw, ph = rw * s, rh * s
             size = int(min(32, min(pw, ph) * 0.5))
@@ -941,7 +1056,7 @@ class Frames(Gtk.Box):
             cr.set_source_rgba(*a, 0.22 if hot else 0.12 if f["name"] == current else 0.07)
             cr.fill()
 
-        # windows: solid cards (icons are drawn over them by the overlay)
+        # windows: a live picture of each (a card with its icon until one comes)
         for i, w in enumerate(t["windows"]):
             hot = i == self.hover_win
             path(w["rect"], 4)
@@ -952,6 +1067,21 @@ class Frames(Gtk.Box):
             else:
                 cr.set_source_rgba(0.21, 0.21, 0.24, 1)
             cr.fill_preserve()
+            img = self.thumbs.get(w["id"])
+            if img is not None and img.get_width() > 0 and img.get_height() > 0:
+                # Fitted into the place it lives (a tiled window's picture has
+                # its tile's shape), centred, clipped to the card.
+                rx, ry, rw, rh = w["rect"]
+                px, py, pw, ph = ox + rx * s, oy + ry * s, rw * s, rh * s
+                k = min(pw / img.get_width(), ph / img.get_height())
+                cr.save()
+                cr.clip_preserve()
+                cr.translate(px + (pw - img.get_width() * k) / 2, py + (ph - img.get_height() * k) / 2)
+                cr.scale(k, k)
+                cr.set_source_surface(img, 0, 0)
+                cr.get_source().set_filter(cairo.FILTER_GOOD)
+                cr.paint_with_alpha(1.0 if hot or w.get("is_focused") else 0.92)
+                cr.restore()
             cr.set_line_width(1.5 if hot else 1)
             cr.set_source_rgba(1, 1, 1, 0.55 if hot else 0.16)
             cr.stroke()
@@ -1525,7 +1655,7 @@ class Audio:
             for o in outs:
                 pr = o.get("properties", {})
                 # level meters (pavucontrol, our own sliders) aren't recording
-                if pr.get("stream.monitor") == "true" or o.get("source", "").endswith(".monitor") \
+                if pr.get("stream.monitor") == "true" or str(o.get("source", "")).endswith(".monitor") \
                         or pr.get("media.class") == "Stream/Input/Monitor":
                     continue
                 name = pr.get("application.name") or pr.get("application.process.binary") or "An app"
@@ -2203,6 +2333,50 @@ OSD_NO_DOCK = 40
 DOCK_HIDDEN = ("preview", "full", "locked")
 
 
+class Presence:
+    """The presence sensor, as session/pancake-presence reports it: whether you're at
+    the laptop, and whether walking away locks the screen (its setting file)."""
+
+    STATUS = os.path.join(GLib.get_user_runtime_dir(), "pancake-presence.json")
+    SETTING = os.path.join(GLib.get_user_state_dir(), "pancake", "presence")
+
+    def status(self):
+        """The daemon's latest report, or None when it isn't running a sensor."""
+        try:
+            if time.time() - os.path.getmtime(self.STATUS) > 5:
+                return None
+            with open(self.STATUS) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    @property
+    def ok(self):
+        return self.status() is not None
+
+    def auto_lock(self):
+        try:
+            with open(self.SETTING) as f:
+                return f.read().strip() != "off"
+        except OSError:
+            return True
+
+    def set_auto_lock(self, on):
+        os.makedirs(os.path.dirname(self.SETTING), exist_ok=True)
+        with open(self.SETTING, "w") as f:
+            f.write("on\n" if on else "off\n")
+
+    def subtitle(self):
+        st = self.status()
+        if st is None:
+            return ""
+        if st.get("present"):
+            return "You're here" + ("" if self.auto_lock() else " · no auto-lock")
+        away = int(time.time() - st.get("since", time.time()))
+        when = f"{away} s" if away < 60 else f"{away // 60} min"
+        return f"Away {when}" + ("" if self.auto_lock() else " · no auto-lock")
+
+
 class OSD:
     """The volume / brightness / microphone pop-up over the dock (no input)."""
 
@@ -2549,6 +2723,480 @@ class Drives:
 
 # ---------------------------------------------------------------- right: quick settings
 
+# ---------------------------------------------------------------- focused mic
+
+FM_NAME, FM_PATH, FM_IFACE = "local.FocusedMic", "/local/FocusedMic", "local.FocusedMic1"
+FM_VOICE = (51 / 255, 209 / 255, 122 / 255)   # GNOME green
+FM_PINNED = (1.0, 163 / 255, 72 / 255)         # GNOME orange
+FM_CLICK_REACH = 12  # degrees: a click counts for the nearest sound this close
+FM_SNAP = 7          # degrees: aiming this close to the middle snaps to straight ahead
+FM_FG = (0.91, 0.91, 0.92)
+FM_GLOW = (0.62, 0.78, 1.0)
+FM_GLOW_FLOOR, FM_GLOW_SPAN = 0.22, 0.5  # direction-map score: no glow below, full glow above the sum
+
+
+class FocusedMic:
+    """Client for the Focused Mic engine (~/Projects/mic-array) on the session bus:
+    the 4-mic array steered toward a sound. Follows the engine coming and going."""
+
+    def __init__(self, on_change, on_sources, on_event):
+        self.on_change, self.on_sources, self.on_event = on_change, on_sources, on_event
+        self.p = None
+        self.sources = []   # dicts: id, direction, level, selected, kind
+        self.direction = 0.0
+        self.field = []     # DirectionMap: scores for -90..90 in 2° steps
+        self.field_at = 0.0
+        self.subs = []
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        Gio.bus_watch_name_on_connection(self.bus, FM_NAME, Gio.BusNameWatcherFlags.NONE,
+                                         lambda *_: self._appeared(), lambda *_: self._vanished())
+
+    def _appeared(self):
+        try:
+            self.p = Gio.DBusProxy.new_sync(self.bus, Gio.DBusProxyFlags.DO_NOT_AUTO_START, None,
+                                            FM_NAME, FM_PATH, FM_IFACE, None)
+        except GLib.Error as e:
+            log(f"focused mic: {e.message}")
+            return
+        self.p.connect("g-properties-changed", lambda *_: self.on_change())
+        self.p.connect("g-signal", self._signal)
+        self.on_change()
+
+    def _vanished(self):
+        self.p = None
+        self.sources = []
+        self.field = []
+        self.on_change()
+
+    def _signal(self, _p, _sender, name, params):
+        if name == "SourcesChanged":
+            sources, self.direction = params.unpack()
+            self.sources = [dict(id=i, direction=d, level=l, selected=s, kind=k)
+                            for i, d, l, s, k in sources]
+            self.on_sources()
+        elif name == "DirectionMap":
+            self.field, self.field_at = list(params.unpack()[0]), time.monotonic()
+        elif name == "Event":
+            self.on_event(params.unpack()[0])
+            self.on_change()
+
+    @property
+    def running(self):
+        return self.p is not None and self.p.get_name_owner() is not None
+
+    def get(self, name, default=None):
+        return prop(self.p, name, default) if self.running else default
+
+    def set(self, name, variant):
+        if self.running:
+            set_prop(self.p, name, variant)
+
+    def call(self, method, args=None, done=None):
+        if not self.running:
+            return
+
+        def finish(p, res):
+            try:
+                out = p.call_finish(res)
+            except GLib.Error as e:
+                log(f"focused mic: {method}: {e.message}")
+                return
+            if done:
+                done(out.unpack())
+        self.p.call(method, args, Gio.DBusCallFlags.NONE, 2000, None, finish)
+
+    def focusing(self):
+        return self.running and self.get("Mode") != "wide"
+
+    def toggle_focusing(self):
+        self.call("SetMode", GLib.Variant("(s)", ("voices" if self.get("Mode") == "wide" else "wide",)))
+
+    def follow(self, source):
+        # A dot can vanish just as it's clicked; listening that way is the next best thing.
+        def done(out):
+            if not out[0]:
+                self.aim(source["direction"])
+        self.call("Select", GLib.Variant("(i)", (source["id"],)), done)
+
+    def aim(self, direction):
+        self.call("SetDirection", GLib.Variant("(d)", (max(-90.0, min(90.0, direction)),)))
+
+    def subtitle(self):
+        if not self.running:
+            return "Not running"
+        d = self.get("Direction", 0.0)
+        where = "left" if d < -20 else "right" if d > 20 else "middle"
+        return {"wide": "All around", "manual": f"Fixed · {where}", "track": f"Following · {where}",
+                "you": "Following you", "voices": "Following voices"}.get(self.get("Mode"), "Loudest sound")
+
+
+def star(cr, x, y, r):
+    for i in range(10):
+        a = -math.pi / 2 + i * math.pi / 5
+        d = r * 0.45 if i % 2 else r
+        (cr.line_to if i else cr.move_to)(x + d * math.cos(a), y + d * math.sin(a))
+    cr.close_path()
+    cr.fill()
+
+
+class SoundField:
+    """The laptop seen from the seat, in perspective. x runs along the mic row (the lid's
+    top edge, at the origin), y toward you, z up. A row of mics hears a direction only as
+    a cone around the row, so a sound could be in front or behind. Cut that cone with a
+    plane just above the top edge and you get each sound's line: a hyperbola that bends
+    near the middle of the row and opens out toward the sound's side, one arm toward
+    where it would be in front, one toward where it would be behind. Straight ahead is a
+    straight line front to back; further out to the side, the line opens out more, so
+    the sounds read )))|((( around the laptop."""
+
+    LID_W, LID_H, TILT, BASE_D = 1.0, 0.64, math.radians(14), 0.66
+    EYE, LOOK = (0.0, 1.6, 1.1), (0.0, 0.05, -0.2)
+    REACH = 0.72        # how far a line runs from the middle of the row
+    LIFT = 0.2          # the plane above the top edge: how round the bend is
+    STEPS = 40
+
+    def __init__(self):
+        e, t = self.EYE, self.LOOK
+        f = [t[i] - e[i] for i in range(3)]
+        n = math.sqrt(sum(c * c for c in f))
+        self.fwd = [c / n for c in f]
+        fx, fy, fz = self.fwd
+        rl = math.hypot(fx, fy)
+        self.right = (-fy / rl, fx / rl, 0.0)        # level: ẑ × fwd
+        rx, ry, _ = self.right
+        self.up = (-fz * ry, fz * rx, fx * ry - fy * rx)   # fwd × right: z up
+        self.size = None
+
+    def raw(self, p):
+        v = [p[i] - self.EYE[i] for i in range(3)]
+        z = sum(v[i] * self.fwd[i] for i in range(3))
+        return sum(v[i] * self.right[i] for i in range(3)) / z, -sum(v[i] * self.up[i] for i in range(3)) / z
+
+    def fit(self, w, h):
+        if self.size == (w, h):
+            return
+        pts = [self.raw(p) for p in self.laptop_points()]
+        for d in range(-90, 91, 5):
+            pts += [self.raw(p) for p in self.ring(d)]
+        x0, x1 = min(p[0] for p in pts), max(p[0] for p in pts)
+        y0, y1 = min(p[1] for p in pts), max(p[1] for p in pts)
+        m = 14
+        self.k = min((w - 2 * m) / (x1 - x0), (h - 2 * m) / (y1 - y0))
+        self.ox = w / 2 - self.k * (x0 + x1) / 2
+        self.oy = h / 2 - self.k * (y0 + y1) / 2
+        self.size = (w, h)
+        self.curves = {}
+
+    def proj(self, p):
+        x, y = self.raw(p)
+        return self.ox + self.k * x, self.oy + self.k * y
+
+    def hinge(self):
+        return self.LID_H * math.sin(self.TILT), -self.LID_H * math.cos(self.TILT)
+
+    def laptop_points(self):
+        hw = self.LID_W / 2
+        hy, hz = self.hinge()
+        lid = [(-hw, 0, 0), (hw, 0, 0), (hw, hy, hz), (-hw, hy, hz)]
+        base = [(-hw, hy, hz), (hw, hy, hz), (hw, hy + self.BASE_D, hz), (-hw, hy + self.BASE_D, hz)]
+        return lid + base
+
+    def ring(self, d):
+        """Direction d's line, from its front end (toward you) through the bend beside the
+        middle of the row to its back end. Each arm runs REACH out along one of the two
+        directions a row of mics can't tell apart (in front at d, behind at d). The bend is
+        the cone of those directions cut by a plane LIFT·cos d above the top edge, so it is
+        exactly a hyperbola, x = sin d·√(LIFT² + r²), y = ±r·cos d: straight ahead it is a
+        straight line front to back; toward the side the bend moves out and the arms close
+        up, and at ±90 they are one line straight along the row. The bend is index STEPS//2."""
+        a = math.radians(max(-90.0, min(90.0, d)))
+        sa, ca = math.sin(a), math.cos(a)
+        z = self.LIFT * ca
+        pts = []
+        for i in range(self.STEPS + 1):
+            u = 1 - 2 * i / self.STEPS          # +1 front … 0 bend … -1 behind
+            r = self.REACH * abs(u)
+            pts.append((sa * math.sqrt(self.LIFT ** 2 + r * r), math.copysign(r, u) * ca, z))
+        return pts
+
+    def poly(self, cr, pts, close=True):
+        for i, p in enumerate(pts):
+            (cr.line_to if i else cr.move_to)(*self.proj(p))
+        if close:
+            cr.close_path()
+
+    def laptop(self, cr):
+        lp = self.laptop_points()
+        hw = self.LID_W / 2
+        hy, hz = self.hinge()
+        cr.set_line_join(1)
+        # base: faint, with a hint of keyboard and touchpad
+        self.poly(cr, lp[4:])
+        cr.set_source_rgba(*FM_FG, 0.035)
+        cr.fill_preserve()
+        cr.set_source_rgba(*FM_FG, 0.10)
+        cr.set_line_width(1)
+        cr.stroke()
+        kb = [(-hw * 0.86, hy + 0.08, hz), (hw * 0.86, hy + 0.08, hz),
+              (hw * 0.86, hy + 0.36, hz), (-hw * 0.86, hy + 0.36, hz)]
+        tp = [(-0.15, hy + 0.43, hz), (0.15, hy + 0.43, hz), (0.15, hy + 0.6, hz), (-0.15, hy + 0.6, hz)]
+        for q in (kb, tp):
+            self.poly(cr, q)
+            cr.set_source_rgba(*FM_FG, 0.05)
+            cr.stroke()
+        # lid, then its screen
+        self.poly(cr, lp[:4])
+        cr.set_source_rgba(*FM_FG, 0.05)
+        cr.fill_preserve()
+        cr.set_source_rgba(*FM_FG, 0.13)
+        cr.stroke()
+        s = 0.035
+        scr = [(-hw + s, 0, -s), (hw - s, 0, -s), (hw - s, hy * (1 - 0.06), hz + s), (-hw + s, hy * (1 - 0.06), hz + s)]
+        self.poly(cr, scr)
+        cr.set_source_rgba(*FM_FG, 0.05)
+        cr.stroke()
+        # the mic row along the top edge
+        self.poly(cr, lp[:2], close=False)
+        cr.set_source_rgba(*FM_FG, 0.3)
+        cr.set_line_width(1.5)
+        cr.stroke()
+        cr.set_source_rgba(*FM_FG, 0.7)
+        # Focused Mic's MIC_X (±71, ±103 mm) on the X1 Nano's 293 mm wide lid
+        for x in (-0.352, -0.242, 0.242, 0.352):
+            px, py = self.proj((x, 0, 0))
+            cr.arc(px, py, 1.8, 0, 2 * math.pi)
+            cr.fill()
+
+    def line(self, cr, pts, color, alpha, width, dash=None):
+        """A line with depth, in one stroke (no join to show): full strength over the front
+        arm, fading along the behind arm. The gradient runs from tip to tip; when the tips
+        meet (a sound straight off to the side) the line is plain."""
+        front, back = self.proj(pts[0]), self.proj(pts[-1])
+        if math.dist(front, back) >= 4:
+            g = cairo.LinearGradient(*front, *back)
+            g.add_color_stop_rgba(0, *color, alpha)
+            g.add_color_stop_rgba(0.5, *color, alpha)
+            g.add_color_stop_rgba(1, *color, alpha * 0.35)
+            cr.set_source(g)
+        else:
+            cr.set_source_rgba(*color, alpha)
+        self.poly(cr, pts, close=False)
+        cr.set_line_width(width)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_dash(dash or [])
+        cr.stroke()
+        cr.set_dash([])
+
+    def beam(self, cr, d):
+        self.line(cr, self.ring(d), ACCENT, 0.24, 12)
+
+    def source(self, cr, s):
+        level = max(0.0, min(1.0, (s["level"] + 75) / 45))
+        kind = s["kind"]
+        color = {"voice": FM_VOICE, "pinned": FM_PINNED, "you": ACCENT}.get(kind, FM_FG)
+        alpha = 0.45 + 0.45 * level if kind == "sound" else 1.0
+        pts = self.ring(s["direction"])
+        if s["selected"]:
+            self.line(cr, pts, color, 0.3, 9)
+        # shape as well as colour: plain for sounds and voices, dashed when pinned, stars for you
+        self.line(cr, pts, color, alpha, 1.5 + 2 * level, [6, 4] if kind == "pinned" else None)
+        if kind == "you":
+            for p, a, r in ((pts[0], 1.0, 6), (pts[-1], 0.45, 4)):
+                cr.set_source_rgba(*color, a)
+                star(cr, *self.proj(p), r)
+
+    def draw(self, cr, w, h, sources, focus_dir=None, field=None, guide=None):
+        """guide: None = no centre line, False = faint (dragging), True = lit (snapped)."""
+        self.fit(w, h)
+        self.laptop(cr)
+        if field:
+            self.glow(cr, field)
+        if guide is not None:
+            self.line(cr, self.ring(0), ACCENT if guide else FM_FG, 0.7 if guide else 0.22, 1.2, [3, 4])
+        if focus_dir is not None:
+            self.beam(cr, focus_dir)
+        # quiet sounds first, so voices and you stay on top
+        order = {"sound": 0, "pinned": 1, "voice": 2, "you": 3}
+        for s in sorted(sources, key=lambda s: (s["selected"], order.get(s["kind"], 0))):
+            self.source(cr, s)
+
+    def screen(self, d):
+        """Direction d's line in widget pixels (whole degrees are cached per size)."""
+        if d not in self.curves:
+            self.curves[d] = [self.proj(p) for p in self.ring(d)]
+        return self.curves[d]
+
+    def distance(self, x, y, d):
+        """Pixels from a point to direction d's line."""
+        return min(math.hypot(px - x, py - y) for px, py in self.screen(round(d)))
+
+    def glow(self, cr, field):
+        """The direction map as a glowing sheet: one-degree strips between neighbouring
+        lines, brighter where the engine is surer a sound comes from that way. Each strip
+        is two halves from the bend (in front, behind), fading out toward its end, so the
+        sheet closes up smoothly into the single line off each side.
+        field = scores for -90..90 in 2° steps."""
+        if len(field) < 2:
+            return
+        vals = [max(0.0, min(1.0, (m - FM_GLOW_FLOOR) / FM_GLOW_SPAN)) ** 1.4 for m in field]
+        if max(vals) < 0.01:
+            return
+        n = len(vals)
+        cr.save()
+        cr.set_antialias(cairo.ANTIALIAS_NONE)   # neighbouring strips meet without seams
+        for d in range(-90, 90):
+            x = (d + 90.5) * (n - 1) / 180
+            i = min(int(x), n - 2)
+            v = vals[i] + (vals[i + 1] - vals[i]) * (x - i)
+            if v < 0.01:
+                continue
+            a, b = self.screen(d), self.screen(d + 1)
+            mid = len(a) // 2
+            # near the side the two halves lie on each other: share the light between them
+            side = math.sin(math.radians(abs(d) + 0.5)) ** 8
+            for front in (True, False):
+                pa, pb = (a[:mid + 1], b[:mid + 1]) if front else (a[mid:], b[mid:])
+                bend, tip = a[mid], (a[0] if front else a[-1])
+                if math.dist(bend, tip) < 1:
+                    continue
+                cr.move_to(*pa[0])
+                for q in pa[1:]:
+                    cr.line_to(*q)
+                for q in reversed(pb):
+                    cr.line_to(*q)
+                cr.close_path()
+                g = cairo.LinearGradient(*bend, *tip)
+                k = (0.55 if front else 0.5) * v * (1 - 0.5 * side)
+                g.add_color_stop_rgba(0, *FM_GLOW, k * 0.85)
+                g.add_color_stop_rgba(0.55, *FM_GLOW, k)
+                g.add_color_stop_rgba(1, *FM_GLOW, 0)
+                cr.set_source(g)
+                cr.fill()
+        cr.restore()
+
+    def source_at(self, x, y, sources, reach=10):
+        """The sound whose line passes within reach px, nearest first, or None."""
+        hits = [(self.distance(x, y, s["direction"]), s) for s in sources]
+        hits = [h for h in hits if h[0] <= reach]
+        return min(hits, key=lambda h: h[0])[1] if hits else None
+
+    def angle_at(self, x, y):
+        """The direction whose line passes closest to a point (for aiming)."""
+        return min(range(-90, 91), key=lambda d: self.distance(x, y, d))
+
+
+class SoundMap(Gtk.DrawingArea):
+    """The sounds around the laptop (see SoundField), clickable: a line = follow that
+    sound, anywhere else = aim there."""
+
+    def __init__(self, mic):
+        super().__init__()
+        self.mic = mic
+        self.field = SoundField()
+        self.add_css_class("micmap")
+        self.set_content_height(200)
+        self.set_hexpand(True)
+        self.set_draw_func(self.draw)
+        # one gesture for both: a press that barely moves is a click, else dragging aims
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", self.on_drag_begin)
+        drag.connect("drag-update", self.on_drag_update)
+        drag.connect("drag-end", self.on_drag_end)
+        self.add_controller(drag)
+        self.press = (0.0, 0.0)
+        self.drag_angle = None   # while dragging: where it aims (drawn at once)
+        self.sent = None
+        self.set_cursor(Gdk.Cursor.new_from_name("pointer"))
+        self.shown = []
+        self.add_tick_callback(self.tick)
+
+    def tick(self, _widget, _clock):
+        """Ease the shown glow toward the engine's latest map (it comes at 10 Hz); an old
+        map (engine quiet, gone, or the page just opened) fades out."""
+        mic = self.mic
+        fresh = mic.field and time.monotonic() - mic.field_at < 0.6
+        target = mic.field if fresh else [0.0] * len(self.shown)
+        if len(self.shown) != len(target):
+            self.shown = [0.0] * len(target)
+        moved = 0.0
+        for i, t in enumerate(target):
+            step = (t - self.shown[i]) * 0.2
+            self.shown[i] += step
+            moved = max(moved, abs(step))
+        if moved > 0.002:
+            self.queue_draw()
+        return True
+
+    def draw(self, _area, cr, w, h):
+        mic = self.mic
+        if not mic.running:
+            self.field.draw(cr, w, h, [])
+            return
+        if self.drag_angle is not None:
+            focus = self.drag_angle
+        else:
+            focus = mic.get("Direction", mic.direction) if mic.focusing() else None
+        self.field.draw(cr, w, h, mic.sources, focus_dir=focus, field=self.shown,
+                        guide=None if self.drag_angle is None else self.drag_angle == 0)
+
+    @staticmethod
+    def snap(angle):
+        return 0 if abs(angle) < FM_SNAP else angle
+
+    def on_drag_begin(self, _g, x, y):
+        self.press = (x, y)
+        self.sent = None
+
+    def on_drag_update(self, _g, dx, dy):
+        if not self.mic.running:
+            return
+        if self.drag_angle is None and math.hypot(dx, dy) < 5:
+            return                      # still a click
+        if self.drag_angle is None:
+            self.set_cursor(Gdk.Cursor.new_from_name("grabbing"))
+        self.field.fit(self.get_width(), self.get_height())
+        angle = self.snap(self.field.angle_at(self.press[0] + dx, self.press[1] + dy))
+        self.drag_angle = angle
+        if self.sent is None or abs(angle - self.sent) >= 1:
+            self.mic.aim(angle)
+            self.sent = angle
+        self.queue_draw()
+
+    def on_drag_end(self, _g, dx, dy):
+        if self.drag_angle is None:
+            self.on_click(self.press[0] + dx, self.press[1] + dy)
+            return
+        if self.drag_angle != self.sent:
+            self.mic.aim(self.drag_angle)
+        self.drag_angle = None
+        self.set_cursor(Gdk.Cursor.new_from_name("pointer"))
+        self.queue_draw()
+
+    def on_click(self, x, y):
+        if not self.mic.running:
+            return
+        self.field.fit(self.get_width(), self.get_height())
+        hit = self.field.source_at(x, y, self.mic.sources)
+        if hit is None:
+            # sources jump about, so a click near a sound's direction still counts for it
+            angle = self.field.angle_at(x, y)
+            near = [s for s in self.mic.sources if abs(s["direction"] - angle) < FM_CLICK_REACH]
+            hit = min(near, key=lambda s: abs(s["direction"] - angle)) if near else None
+            if hit is None:
+                self.mic.aim(self.snap(angle))
+                return
+        self.mic.follow(hit)
+
+
+def mic_settings_cmd():
+    """The Focused Mic settings window (Pancake's port of the GNOME extension's prefs)."""
+    here = os.path.join(os.path.dirname(os.path.realpath(__file__)), "pancake-mic-settings")
+    if os.access(here, os.X_OK):
+        return [here]
+    found = shutil.which("pancake-mic-settings")
+    return [found] if found else None
+
+
 class Tile(Gtk.Box):
     """A GNOME-style quick toggle: icon + title + subtitle, optional "more" arrow."""
 
@@ -2674,6 +3322,9 @@ class QuickSettings(Gtk.Button):
         self.night = NightLight(self.update)
         self.dark = DarkStyle(self.update)
         self.airplane = Airplane()
+        self.mic = FocusedMic(self.update, self.mic_sources, self.mic_event)
+        self.presence = Presence()
+        self.mic_settings = mic_settings_cmd()
         self.lock_cmd = locker()
         self.shot_cmd = session_tool("pancake-screenshot") if shutil.which("grim") else None
         self.warned = set()
@@ -2693,8 +3344,10 @@ class QuickSettings(Gtk.Button):
         self.audio_page, self.audio_list = self.subpage("Sound Output", "audio-speakers-symbolic",
                                                         "Sound Settings", lambda: open_settings("sound"))
         self.power_page, self.power_list = self.subpage("Power Off", "system-shutdown-symbolic")
+        self.mic_page = self.build_mic_page()
         for name, page in (("wifi", self.wifi_page), ("bt", self.bt_page),
-                           ("audio", self.audio_page), ("power", self.power_page)):
+                           ("audio", self.audio_page), ("power", self.power_page),
+                           ("mic", self.mic_page)):
             self.stack.add_named(page, name)
         self.pop.set_child(self.stack)
         self.pop.connect("show", lambda *_: self.on_open())
@@ -2748,6 +3401,13 @@ class QuickSettings(Gtk.Button):
                             lambda: self.night.set(not self.night.active()))
         self.t_dark = Tile("weather-clear-night-symbolic", "Dark Style",
                            lambda: self.dark.set(not self.dark.active()))
+        self.t_presence = Tile("system-lock-screen-symbolic", "Walk-Away Lock",
+                               lambda: (self.presence.set_auto_lock(not self.presence.auto_lock()),
+                                        self.update()))
+        self.t_presence.set_tooltip_text("Lock the screen when the presence sensor sees you leave,\n"
+                                         "and wake the screens when you come back")
+        self.t_mic = Tile("audio-input-microphone-symbolic", "Microphone",
+                          self.mic.toggle_focusing, lambda: self.show_page("mic"))
         self.t_air = Tile("airplane-mode-symbolic", "Airplane Mode",
                           lambda: self.airplane.set(not self.airplane.active(),
                                                     lambda: (self.net.refresh(), self.update())))
@@ -2780,6 +3440,10 @@ class QuickSettings(Gtk.Button):
             tiles.append(self.t_air)
         if self.bar.clock.dunst.ok:
             tiles.append(self.t_dnd)
+        if self.mic.running:
+            tiles.append(self.t_mic)
+        if self.presence.ok:
+            tiles.append(self.t_presence)
         for i, t in enumerate(tiles):
             self.tiles_grid.attach(t, i % 2, i // 2, 1, 1)
 
@@ -2805,7 +3469,90 @@ class QuickSettings(Gtk.Button):
             page.append(b)
         return page, lst
 
+    def build_mic_page(self):
+        """Focused Mic, as the GNOME extension's tile menu: the live map of sounds, then
+        the modes and preview buttons."""
+        page, lst = self.subpage("Microphone", "audio-input-microphone-symbolic",
+                                 "Focused Mic Settings" if self.mic_settings else None,
+                                 lambda: run(self.mic_settings))
+        self.mic_sub = label("", "hint", xalign=0)   # kept up to date, not shown
+        self.mic_map = SoundMap(self.mic)
+        lst.append(self.mic_map)
+
+        def btn(text, cb, tip=None):
+            b = Gtk.Button(label=text)
+            b.add_css_class("micbtn")
+            b.set_hexpand(True)
+            b.connect("clicked", lambda *_: cb())
+            if tip:
+                b.set_tooltip_text(tip)
+            return b
+        m = self.mic
+        self.mb_you = btn("Follow you", self.mic_follow_you, "Stay with your voice as you move around")
+        self.mb_voices = btn("Follow voices", lambda: m.call("SetMode", GLib.Variant("(s)", ("voices",))),
+                             "Listen to whoever is talking, leaving out other sounds")
+        self.mb_noise = btn("Noise cleanup", lambda: m.set("NoiseCleanup",
+                                                           GLib.Variant("b", not m.get("NoiseCleanup", False))),
+                            "Reduce steady background noise such as fans")
+        self.mb_live = btn("Listen", lambda: m.call("Preview", GLib.Variant(
+            "(s)", ("off" if m.get("PreviewMode") == "live" else "live",))),
+            "Play what Focused Mic hears through your current output")
+        self.mb_replay = btn("Replay", lambda: m.call("Preview", GLib.Variant("(s)", ("replay",))),
+                             "Play back the last 5 seconds, with no risk of feedback")
+        rows = vbox(6, hbox(6, self.mb_you, self.mb_voices),
+                    hbox(6, self.mb_noise, self.mb_live, self.mb_replay))
+        rows.set_margin_top(6)
+        lst.append(rows)
+        return page
+
+    def mic_follow_you(self):
+        if self.mic.get("Enrolled", False):
+            self.mic.call("SetMode", GLib.Variant("(s)", ("you",)))
+        elif self.mic_settings:
+            # not taught yet: the settings window walks through it
+            self.pop.popdown()
+            run(self.mic_settings + ["--enrol"])
+
+    def mic_keepalive(self):
+        """Keep the mic on while the map is showing, so it can show where sounds are."""
+        if not (self.pop.get_visible() and self.stack.get_visible_child_name() == "mic"):
+            self.mic_keep_id = 0
+            return False
+        self.mic.call("Monitor")
+        return True
+
+    def mic_sources(self):
+        if self.pop.get_visible() and self.stack.get_visible_child_name() == "mic":
+            self.mic_map.queue_draw()
+
+    def mic_event(self, kind):
+        if kind == "howl":
+            self.bar.notify("focused-mic", "Focused Mic preview stopped",
+                            "Feedback started, so the live preview was turned off and its volume lowered.",
+                            "audio-input-microphone-symbolic")
+        elif kind == "track-lost":
+            self.bar.notify("focused-mic", "Focused Mic lost the sound it was following",
+                            "It keeps listening in the same direction.", "audio-input-microphone-symbolic")
+
+    def update_mic(self):
+        m = self.mic
+        self.t_mic.set(m.focusing(), m.subtitle())
+        running = m.running
+        self.mic_sub.set_text(("Focused Mic · in use" if m.get("InUse") else "Focused Mic")
+                              if running else "Focused Mic is not running")
+        mode = m.get("Mode")
+        for b, on in ((self.mb_you, mode == "you"), (self.mb_voices, mode == "voices"),
+                      (self.mb_noise, m.get("NoiseCleanup", False)),
+                      (self.mb_live, m.get("PreviewMode") == "live"), (self.mb_replay, False)):
+            b.set_sensitive(running)
+            (b.add_css_class if running and on else b.remove_css_class)("on")
+        self.mic_map.queue_draw()
+
     def show_page(self, name):
+        if name == "mic":
+            self.mic.call("Monitor")
+            if not getattr(self, "mic_keep_id", 0):
+                self.mic_keep_id = GLib.timeout_add(2000, self.mic_keepalive)
         if name == "wifi":
             self.fill_wifi(scanning=True)
             # what NetworkManager already knows first, then a fresh scan
@@ -2942,30 +3689,52 @@ class QuickSettings(Gtk.Button):
         if not self.audio.sinks:
             self.row(lst, None, "No outputs found")
 
+    POWER_ACTS = [("suspend", "media-playback-pause-symbolic", "Suspend", None),
+                  ("reboot", "system-reboot-symbolic", "Restart…", "restart"),
+                  ("poweroff", "system-shutdown-symbolic", "Power Off…", "power off"),
+                  ("logout", "system-log-out-symbolic", "Log Out…", "log out")]
+
     def fill_power(self):
         lst = self.power_list
         clear(lst)
-        acts = [("suspend", "media-playback-pause-symbolic", "Suspend", False),
-                ("reboot", "system-reboot-symbolic", "Restart…", True),
-                ("poweroff", "system-shutdown-symbolic", "Power Off…", True),
-                ("logout", "system-log-out-symbolic", "Log Out…", True)]
-        for key, ic, text, confirm in acts:
+        self.power_rows = {}
+        for key, ic, text, verb in self.POWER_ACTS:
+            b = self.row(lst, ic, text, None, lambda _b, k=key: self.power_click(k))
+            self.power_rows[key] = b
+        self.show_confirm()
+
+    def power_click(self, key):
+        verb = next(v for k, _, _, v in self.POWER_ACTS if k == key)
+        if verb is None or self.confirming == key:
+            self.do_power(key)
+        else:
+            self.arm(key)
+
+    def show_confirm(self):
+        """Arming changes the row in place: same widget, same height. Rebuilding
+        the list put a taller row under the pointer, the popover resized, and
+        the confirming click was lost (it took three clicks to log out)."""
+        for key, ic, text, verb in self.POWER_ACTS:
+            b = self.power_rows.get(key)
+            if b is None:
+                continue
+            # row(): hbox(icon, vbox(label, ...)); the label is the column's first child.
+            lab = b.get_child().get_first_child().get_next_sibling().get_first_child()
             if self.confirming == key:
-                b = self.row(lst, ic, f"{text.rstrip('…')} now?", "Click again to confirm",
-                             lambda _b, k=key: self.do_power(k))
+                lab.set_text(f"Click again to {verb}")
                 b.add_css_class("confirm")
             else:
-                self.row(lst, ic, text, None,
-                         lambda _b, k=key, c=confirm: self.arm(k) if c else self.do_power(k))
+                lab.set_text(text)
+                b.remove_css_class("confirm")
 
     def arm(self, key):
         self.confirming = key
-        self.fill_power()
+        self.show_confirm()
 
         def disarm():
             if self.confirming == key:
                 self.confirming = None
-                self.fill_power()
+                self.show_confirm()
             return False
         GLib.timeout_add_seconds(5, disarm)
 
@@ -3052,6 +3821,8 @@ class QuickSettings(Gtk.Button):
     def poll_brightness(self):
         if self.light.ok and self.pop.get_visible():
             self.s_light.set(self.light.get())
+        if self.pop.get_visible() and self.presence.ok:
+            self.t_presence.set(self.presence.auto_lock(), self.presence.subtitle())
         return True
 
     # ----- state
@@ -3122,6 +3893,9 @@ class QuickSettings(Gtk.Button):
         d = self.bar.clock.dunst if hasattr(self.bar, "clock") else None
         if d and d.ok:
             self.t_dnd.set(d.paused(), "On" if d.paused() else "Off")
+        self.update_mic()
+        if self.presence.ok:
+            self.t_presence.set(self.presence.auto_lock(), self.presence.subtitle())
         if self.pop.get_visible():
             page = self.stack.get_visible_child_name()
             if page == "bt":
@@ -3149,6 +3923,27 @@ class LayoutButton(Gtk.Button):
             self.set_tooltip_text(f"{state.get('layout', '')}\nclick: next layout")
 
 
+class BindingModeButton(Gtk.Button):
+    """Sway's binding mode, shown beside the frames while it isn't the
+    default one (the resize mode, mod+r). Click = leave it."""
+
+    def __init__(self):
+        super().__init__()
+        self.add_css_class("pill")
+        self.add_css_class("bindmode")
+        self.text = label("")
+        self.set_child(self.text)
+        self.set_visible(False)
+        self.set_tooltip_text("Resize mode: h/j/k/l or the arrows resize the tile\n"
+                              "Return or Escape (or a click) leaves")
+        self.connect("clicked", lambda *_: WM.action("tile-resize-mode"))
+
+    def update(self, state):
+        mode = (state or {}).get("mode") or "default"
+        self.set_visible(mode != "default")
+        self.text.set_text(mode)
+
+
 class Bar(Gtk.Application):
     def __init__(self):
         super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
@@ -3172,7 +3967,7 @@ class Bar(Gtk.Application):
             settings.set_property("gtk-interface-color-scheme", 2)  # dark
         else:
             settings.set_property("gtk-application-prefer-dark-theme", True)
-        # `gapplication action org.pancake.Bar open "'qs'"` (qs, clock, frames)
+        # `gapplication action org.pancake.Bar open "'qs'"` (qs, mic, clock, frames)
         # Media keys: `gapplication action org.pancake.Bar volume "'+5'"` (+N, -N, mute),
         # mic (+N, -N, mute), brightness (+N, -N); each shows the OSD.
         for name, fn in (("open", lambda v: self.open(v)),
@@ -3205,8 +4000,9 @@ class Bar(Gtk.Application):
         self.tray = Tray(self)
         self.qs = QuickSettings(self)
         self.layout = LayoutButton()
+        self.bindmode = BindingModeButton()
 
-        start = hbox(4, self.mode, self.frames)
+        start = hbox(4, self.mode, self.frames, self.bindmode)
         end = hbox(4, self.tray, self.layout, self.qs)
         cb = Gtk.CenterBox()
         cb.add_css_class("bar")
@@ -3266,16 +4062,31 @@ class Bar(Gtk.Application):
             lit[0] = b
             if b is not None:
                 b.add_css_class("edgehover")
+        # The top-left corner up to the last frame button (mode button and the
+        # bar's margins too) shows the minimap; the number under the pointer's
+        # x is highlighted.
+        def corner(x):
+            ok, r = self.frames.compute_bounds(cb)
+            return ok and x <= r.get_x() + r.get_width()
+
+        def moved(x):
+            b = target(x)
+            light(b)
+            self.frames.hover_at(corner(x), b)
+
+        def left():
+            light(None)
+            self.frames.hover_at(False, None)
         m = Gtk.EventControllerMotion()
-        m.connect("enter", lambda _c, x, _y: light(target(x)))
-        m.connect("motion", lambda _c, x, _y: light(target(x)))
-        m.connect("leave", lambda *_: light(None))
+        m.connect("enter", lambda _c, x, _y: moved(x))
+        m.connect("motion", lambda _c, x, _y: moved(x))
+        m.connect("leave", lambda *_: left())
         cb.add_controller(m)
 
     def open(self, what):
         if what == "qs":
             self.qs.pop.popup()
-        elif what in ("wifi", "bt", "audio", "power"):
+        elif what in ("wifi", "bt", "audio", "power", "mic"):
             self.qs.pop.popup()
             self.qs.show_page(what)
         elif what == "clock":
@@ -3356,6 +4167,7 @@ class Bar(Gtk.Application):
         self.mode.update(state)
         self.qs.set_compositor(state)
         self.layout.update(state)
+        self.bindmode.update(state)
 
     def poll(self):
         self.apply_state(WM.state())

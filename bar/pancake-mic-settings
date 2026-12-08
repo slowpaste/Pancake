@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Focused Mic settings for Pancake: the GNOME extension's preferences window and voice
+enrolment (~/Projects/mic-array/extension), as a plain libadwaita app, since there is no
+GNOME Shell here to host extension prefs. Talks to the engine over D-Bus.
+
+  pancake-mic-settings           the settings window
+  pancake-mic-settings --enrol   straight to teaching it your voice
+"""
+
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
+
+APP_ID = "org.pancake.MicSettings"
+NAME, PATH, IFACE = "local.FocusedMic", "/local/FocusedMic", "local.FocusedMic1"
+STRENGTHS = ["off", "normal", "strong"]
+QUIET_AFTER_MS = 4000
+
+# Harvard sentences (IEEE, 1969): short, public-domain, and rich in the sounds of English.
+SENTENCES = [
+    "The birch canoe slid on the smooth planks.",
+    "Glue the sheet to the dark blue background.",
+    "It’s easy to tell the depth of a well.",
+    "These days a chicken leg is a rare dish.",
+    "Rice is often served in round bowls.",
+    "The juice of lemons makes fine punch.",
+    "The box was thrown beside the parked truck.",
+    "Four hours of steady work faced us.",
+    "A large size in stockings is hard to sell.",
+    "The boy was there when the sun rose.",
+    "A rod is used to catch pink salmon.",
+    "The source of the huge river is the clear spring.",
+    "Kick the ball straight and follow through.",
+    "Help the woman get back to her feet.",
+    "A pot of tea helps to pass the evening.",
+    "Smoky fires lack flame and heat.",
+    "The soft cushion broke the man’s fall.",
+    "The salt breeze came across from the sea.",
+    "The girl at the booth sold fifty bonds.",
+    "The small pup gnawed a hole in the sock.",
+    "The fish twisted and turned on the bent hook.",
+    "Press the pants and sew a button on the vest.",
+    "The swan dive was far short of perfect.",
+    "The beauty of the view stunned the young boy.",
+    "Two blue fish swam in the tank.",
+    "Her purse was full of useless trash.",
+    "The colt reared and threw the tall rider.",
+    "It snowed, rained, and hailed the same morning.",
+    "Read verse out loud for pleasure.",
+]
+
+
+class Engine:
+    """The engine's D-Bus object, followed as it comes and goes."""
+
+    def __init__(self, on_change):
+        self.on_change = on_change
+        self.p = None
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        Gio.bus_watch_name_on_connection(self.bus, NAME, Gio.BusNameWatcherFlags.NONE,
+                                         lambda *_: self._appeared(), lambda *_: self._vanished())
+
+    def _appeared(self):
+        self.p = Gio.DBusProxy.new_sync(self.bus, Gio.DBusProxyFlags.DO_NOT_AUTO_START, None,
+                                        NAME, PATH, IFACE, None)
+        self.p.connect("g-properties-changed", lambda *_: self.on_change())
+        self.on_change()
+
+    def _vanished(self):
+        self.p = None
+        self.on_change()
+
+    @property
+    def running(self):
+        return self.p is not None and self.p.get_name_owner() is not None
+
+    def get(self, name, default=None):
+        if not self.running:
+            return default
+        v = self.p.get_cached_property(name)
+        return default if v is None else v.unpack()
+
+    def set(self, name, variant):
+        if self.running:
+            self.p.call("org.freedesktop.DBus.Properties.Set",
+                        GLib.Variant("(ssv)", (IFACE, name, variant)),
+                        Gio.DBusCallFlags.NONE, -1, None, None)
+
+    def call(self, method, args=None):
+        if self.running:
+            self.p.call(method, args, Gio.DBusCallFlags.NONE, 2000, None, None)
+
+
+class EnrolmentDialog(Adw.Dialog):
+    """Teaches Focused Mic your voice: read some sentences, at your own pace."""
+
+    def __init__(self, engine):
+        super().__init__(title="Your Voice", content_width=460, content_height=640)
+        self.engine = engine
+        self.reading = False
+        self.quiet_id = 0
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        self.stack.add_named(self.intro_page(), "intro")
+        self.stack.add_named(self.reading_page(), "reading")
+        self.stack.add_named(self.done_page(), "done")
+        view = Adw.ToolbarView(content=self.stack)
+        view.add_top_bar(Adw.HeaderBar())
+        self.set_child(view)
+        self.changed_id = engine.p.connect("g-properties-changed", lambda *_: self.on_progress()) \
+            if engine.running else 0
+        self.connect("closed", lambda *_: self.on_closed())
+
+    def pill(self, text, cb):
+        b = Gtk.Button(label=text, halign=Gtk.Align.CENTER)
+        b.add_css_class("pill")
+        b.add_css_class("suggested-action")
+        b.connect("clicked", lambda *_: cb())
+        return b
+
+    def intro_page(self):
+        return Adw.StatusPage(
+            icon_name="audio-input-microphone-symbolic", title="Teach It Your Voice",
+            description="Read a few sentences out loud in your normal voice, at your own pace. "
+                        "It takes about a minute, and it works best with nobody else talking.\n\n"
+                        "A fingerprint of your voice stays on this computer. You can forget it at any time.",
+            child=self.pill("Start", self.start))
+
+    def reading_page(self):
+        lst = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        lst.add_css_class("boxed-list")
+        for sentence in SENTENCES:
+            lab = Gtk.Label(label=sentence, wrap=True, xalign=0, margin_top=12, margin_bottom=12,
+                            margin_start=12, margin_end=12)
+            lst.append(Gtk.ListBoxRow(child=lab, activatable=False))
+        clamp = Adw.Clamp(child=lst, margin_top=6, margin_bottom=12, margin_start=12, margin_end=12)
+        scroller = Gtk.ScrolledWindow(child=clamp, vexpand=True,
+                                      hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.bar = Gtk.ProgressBar(margin_start=18, margin_end=18)
+        self.status = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER,
+                                margin_start=18, margin_end=18)
+        self.status.add_css_class("dim-label")
+        heading = Gtk.Label(label="Read These Out Loud", margin_top=6, margin_bottom=6)
+        heading.add_css_class("title-3")
+        footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=8, margin_bottom=16)
+        footer.append(self.bar)
+        footer.append(self.status)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        for w in (heading, scroller, footer):
+            box.append(w)
+        return box
+
+    def done_page(self):
+        return Adw.StatusPage(
+            icon_name="object-select-symbolic", title="All Set",
+            description="Choose Follow You in the Microphone tile to have it stay with you as you move around.",
+            child=self.pill("Done", self.close))
+
+    def start(self):
+        self.stack.set_visible_child_name("reading")
+        self.reading = True
+        self.bar.set_fraction(0)
+        self.status.set_label("Listening…")
+        self.engine.call("StartEnrolment")
+        self.watch_for_silence()
+
+    def watch_for_silence(self):
+        if self.quiet_id:
+            GLib.source_remove(self.quiet_id)
+
+        def quiet():
+            self.quiet_id = 0
+            if self.reading:
+                self.status.set_label("Can’t hear you yet. Try speaking up or moving closer.")
+            return False
+        self.quiet_id = GLib.timeout_add(QUIET_AFTER_MS, quiet)
+
+    def on_progress(self):
+        if not self.reading:
+            return
+        progress = self.engine.get("EnrolProgress", 0.0)
+        if progress > self.bar.get_fraction():
+            self.bar.set_fraction(progress)
+            self.status.set_label("Keep going, at your own pace.")
+            self.watch_for_silence()
+        if progress >= 1:
+            self.reading = False
+            self.engine.call("FinishEnrolment")
+            self.stack.set_visible_child_name("done")
+
+    def on_closed(self):
+        if self.quiet_id:
+            GLib.source_remove(self.quiet_id)
+        self.quiet_id = 0
+        if self.changed_id and self.engine.p is not None:
+            self.engine.p.disconnect(self.changed_id)
+        if self.reading:
+            self.engine.call("CancelEnrolment")
+        self.reading = False
+
+
+class Settings(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.win = None
+        self.syncing = False
+
+    def do_command_line(self, cmd):
+        enrol = "--enrol" in cmd.get_arguments()[1:]
+        self.activate()
+        if enrol:
+            self.enrol()
+        return 0
+
+    def do_activate(self):
+        if self.win:
+            self.win.present()
+            return
+        self.engine = Engine(self.sync)
+        win = Adw.PreferencesWindow(application=self, title="Focused Mic")
+        win.set_default_size(560, 640)
+        page = Adw.PreferencesPage(title="Focused Mic", icon_name="audio-input-microphone-symbolic")
+        win.add(page)
+
+        status = Adw.PreferencesGroup()
+        self.banner = Adw.ActionRow(title="Engine", subtitle="Connecting…")
+        status.add(self.banner)
+        page.add(status)
+
+        voice = Adw.PreferencesGroup(
+            title="Your Voice",
+            description="Lets Follow You pick you out and stay with you as you move. "
+                        "The fingerprint of your voice stays on this computer.")
+        self.voice_row = Adw.ActionRow(title="Voice Fingerprint")
+        self.set_up = Gtk.Button(valign=Gtk.Align.CENTER)
+        self.forget = Gtk.Button(label="Forget", valign=Gtk.Align.CENTER)
+        self.forget.add_css_class("destructive-action")
+        self.voice_row.add_suffix(self.set_up)
+        self.voice_row.add_suffix(self.forget)
+        voice.add(self.voice_row)
+        page.add(voice)
+
+        focus = Adw.PreferencesGroup(
+            title="Focusing",
+            description="Stronger focusing turns other directions down further, "
+                        "at the cost of a less natural sound.")
+        self.strength = Adw.ComboRow(title="Focus Strength",
+                                     model=Gtk.StringList.new(["Off", "Normal", "Strong"]))
+        self.noise = Adw.SwitchRow(title="Noise Cleanup",
+                                   subtitle="Reduce steady background noise such as fans")
+        focus.add(self.strength)
+        focus.add(self.noise)
+        page.add(focus)
+
+        preview = Adw.PreferencesGroup(
+            title="Preview",
+            description="Preview plays what Focused Mic hears through your current output, speakers "
+                        "or headphones. Its own sound is cancelled from the mic, and it turns itself "
+                        "off if feedback starts.")
+        self.volume = Adw.SpinRow(title="Preview Volume", subtitle="Relative to the mic level",
+                                  adjustment=Gtk.Adjustment(lower=0, upper=4, step_increment=0.25,
+                                                            page_increment=1), digits=2)
+        preview.add(self.volume)
+        page.add(preview)
+
+        page.add(Adw.PreferencesGroup(
+            title="Good to Know",
+            description="The four mics sit in a row along the top of the screen, so Focused Mic tells "
+                        "left from right well but cannot tell in front of the screen from behind it. "
+                        "Focusing makes the chosen sound clearly louder than the rest; it does not "
+                        "remove other sounds completely."))
+
+        e = self.engine
+        self.set_up.connect("clicked", lambda *_: self.enrol())
+        self.forget.connect("clicked", lambda *_: e.call("ForgetVoice"))
+        self.strength.connect("notify::selected", lambda *_: None if self.syncing else e.set(
+            "FocusStrength", GLib.Variant("s", STRENGTHS[self.strength.get_selected()])))
+        self.noise.connect("notify::active", lambda *_: None if self.syncing else e.set(
+            "NoiseCleanup", GLib.Variant("b", self.noise.get_active())))
+        self.volume.connect("notify::value", lambda *_: None if self.syncing else e.set(
+            "PreviewVolume", GLib.Variant("d", self.volume.get_value())))
+        self.win = win
+        self.sync()
+        win.present()
+
+    def enrol(self):
+        if not self.engine.running:
+            # the engine shows up a moment after start; try once it has
+            GLib.timeout_add(300, lambda: self.enrol() if self.engine.running else None)
+            return
+        EnrolmentDialog(self.engine).present(self.win)
+
+    def sync(self):
+        if not self.win:
+            return
+        e = self.engine
+        for row in (self.voice_row, self.strength, self.noise, self.volume):
+            row.set_sensitive(e.running)
+        if not e.running:
+            self.banner.set_subtitle("Not running — start it with: systemctl --user start focused-mic")
+            return
+        self.syncing = True
+        self.banner.set_subtitle("Running · in use by an app" if e.get("InUse") else "Running")
+        s = e.get("FocusStrength", "normal")
+        self.strength.set_selected(STRENGTHS.index(s) if s in STRENGTHS else 1)
+        self.noise.set_active(bool(e.get("NoiseCleanup", False)))
+        self.volume.set_value(e.get("PreviewVolume", 1.0))
+        enrolled = bool(e.get("Enrolled", False))
+        self.voice_row.set_subtitle("Set up" if enrolled else "Not set up")
+        self.set_up.set_label("Redo…" if enrolled else "Set Up…")
+        self.forget.set_visible(enrolled)
+        self.syncing = False
+
+
+if __name__ == "__main__":
+    sys.exit(Settings().run(sys.argv))
