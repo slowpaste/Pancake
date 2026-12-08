@@ -222,6 +222,18 @@ Scores candidate frame positions only by shape and fit — **no zone/grouping lo
   (e.g. snapped to its zones) tiles without moving at all.
 - Zooming out never undoes snapping: a window snapped to a size keeps that size
   as its home, and tiling restores homes.
+- **Twins vs remembered tilings** (user, 2026-12-07): if tiling leaves every
+  window where it is (homes already a tiling, each tile within 6 px of its
+  home: a *twin* shot; an empty locked screen counts too), table and tiles
+  stay one arrangement, and letting go writes the tiles as they are now
+  (resized, swapped, windows added/closed) back into the homes. Any other
+  shot (a pile) goes back to its homes, and its tiling as left is remembered
+  for exactly that window set; tiling the set again brings it back until a
+  home has moved > 10% of the screen (after the set's common move: a set
+  carried together keeps it) or been resized > ~16%, which drops it.
+  driftwm: `layout/tile_memory.rs` (pure, unit-tested), used in
+  `tile_windows` and `release_shot`; `DriftWm::tile_memory`, in memory only
+  (not across sessions), scaled by `rescale_table`.
 
 ### Tabletop arranging (drag/resize with gentle snapping)
 - Overview (mouse/viewfinder): hold the left button to **pick up the window under
@@ -278,6 +290,74 @@ Zones are only for a realistic test layout; the magnet ignores them.
 - Undo / freeze-layout modifier when a prediction is wrong.
 
 ## Compositor base (decided 2026-12-05): driftwm fork
+- **Two bases (user, 2026-12-07):** the X1 Nano moves to plain Fedora
+  Workstation with full GNOME (Pancake as a Shell extension + a small mutter
+  patch letting windows sit off-screen, shipped from COPR as
+  `dnf install pancake`; not Atomic, not laptop-specific). The MNT Reform
+  Next keeps MNT Debian + this driftwm fork (lighter on its GPU). To keep
+  the two behaving alike, the pure logic is to move into one
+  compositor-free Rust crate that both use. Step 1 done (2026-12-07,
+  `gnome/`, see `gnome/README.md`): two mutter patches (off-screen windows
+  switch; window-group occlusion culling in group coordinates, without
+  which a zoomed view culls the wallpaper and windows at their untransformed
+  places), RPM build from Fedora's SRPM, and an extension with the four
+  stages (camera = transform on `global.window_group`, wallpaper
+  counter-transformed, re-based to real = screen at full size; re-base
+  before tiling, since Wayland applies a resize only on the client's
+  commit). Verified headless (GNOME Shell 51 in a private bus + mount
+  namespace, `gnome/test/headless.sh`): windows fully off-screen, clicks on
+  60%-zoomed off-screen windows hit the drawn buttons, settle/tiling work.
+  mutter clone: `~/Projects/mutter` (tag 51.1, branch `pancake`,
+  uncommitted); gnome-shell 51.1 source for reference:
+  `~/Projects/gnome-shell`. Not yet tried natively or with a touchpad.
+  Step 2 started (2026-12-07): **`pancake-core`**, a dependency-free crate
+  in the driftwm fork (`~/Projects/driftwm/pancake-core`, workspace member;
+  driftwm keeps its paths via `pub use pancake_core::{…}` in
+  `src/layout/mod.rs`, and `layout::snap::SnapRect` is re-exported from
+  it). Holds pancake.rs, shot_nav, aim_assist, tabletop, frame_zones,
+  selection, tile_memory, and new `framing.rs` (`least_motion_frame`, the
+  pure search of driftwm's `least_motion_view`, which now calls it with a
+  closure over `plan_tile_view`; `tile_in_view`). Test it with
+  `cargo test --workspace` (or `-p pancake-core`). The GNOME extension uses
+  it as WebAssembly: `gnome/core-wasm` (cdylib, JSON calls,
+  `build.sh` → `pancake_core.wasm`, not in git; the build container now has
+  `rust-std-static-wasm32-unknown-unknown`), loaded by the extension's
+  `core.js` (GJS runs wasm natively). Extension zoom-in now selects with
+  `select_shot`, frames with `least_motion_frame`, tiles with
+  `tile_in_view`; settle rules come from the core (stages.js and the
+  stand-in tiler.js are gone). Headless: `gnome/test/scenario-frame.sh`.
+  Daily-use safety (2026-12-07, before the native install; user: install
+  once log in/out is known to work): camera timeline only while flying;
+  `session-modes: user, unlock-dialog` (a lock keeps the table, no input
+  while locked); disable() brings off-monitor windows back
+  (`_bringOnScreen`) and turns off-screen windows off; enable() turns
+  them on last; only exactly-3-finger gestures (4 stay GNOME's).
+  Shot-to-shot swipes on GNOME (2026-12-07): the decision after the
+  trail is pancake-core's `shot_nav::swipe_next` (ranked shot → empty
+  neighbour; `reverses` and `SWIPE_MIN` moved there too, driftwm's
+  touch_stages uses them); the extension does the leash, trail and empty
+  locks (`_swipeLead`, `_swipeEnd`, `_lockWindows`, `_lockEmpty`).
+  `_place` / `_rectOf`: a rect sent to a client stands in for its own
+  until committed (≤ 600 ms), else a re-base right after a release moved
+  windows from their stale tiled rects. `gnome/test/scenario-swipe.sh`.
+  `gnome/test/scenario-session.sh` checks it; GDM greeter compared stock
+  vs patched headless (same). Install/undo: `gnome/install-native.sh`,
+  `gnome/uninstall-native.sh` (`--user` = extension only; the user part is
+  done: linked + in enabled-extensions).
+  **First native try froze input** (2026-12-07): the gesture's stage grab
+  was on a non-reactive actor; under a grab Clutter starts events at the
+  grabbed actor (`clutter_sprite_propagate_event`: topmost = grab actor,
+  so the stage's captured-event never fires) and picks only reactive
+  actors in it, so every later event, the gesture's end included, went
+  nowhere. Fix: the grab is on `_catcher` (reactive, whole stage, shown
+  only during a gesture) whose own captured-event feeds `_onCaptured`;
+  valves: any button/key press ends the gesture, and 1.5 s without a
+  gesture event lets go (`GRAB_TIMEOUT_MS`). The grab is needed: mutter
+  forwards gestures to clients unless the stage holds one. Real touchpad
+  events can't be injected headless (constructors are private), so
+  `scenario-session.sh` checks that a real click still reaches Pancake
+  during the grab. Code changes need a fresh login: GNOME Shell keeps the
+  extension's modules cached across disable/enable.
 - Survey of new compositors (niri, Umbriel, driftwm, Nourish, scroll, canvas-wm,
   mono, river 0.4) picked **driftwm**: Rust/Smithay infinite-canvas compositor,
   GPL-3.0, camera model (screen = viewport onto a 2D canvas), already has pan/zoom
@@ -317,11 +397,45 @@ Zones are only for a realistic test layout; the magnet ignores them.
     focus-nearest / move-to-snap / grow-window when unlocked); new windows split
     the focused tile, closed ones give space back (`reconcile_locked_tiles`,
     run each refresh); the camera stays on the shot.
+    **Sway's default keys** (user, 2026-12-07: like stock Sway, not MNT's
+    rebinds; no tabbed/stacked wanted) in `config/driftwm.toml`:
+    hjkl/arrows focus, shift = swap, mod+b/v `tile-split horizontal|vertical`
+    (Sway splith/splitv: the first window opened beside the tile halves it,
+    later ones opened from that container share it equally;
+    `LockedShot::split_groups`, `pancake::insert_beside`), mod+e
+    `tile-split toggle` (the split holding the tile turns; tree read back from
+    the tile rects, `pancake::toggle_split`), mod+r `tile-resize-mode`
+    (bare h/j/k/l/arrows = `tile-resize shrink|grow width|height`,
+    Return/Esc leaves; intercepted in `input/keyboard.rs`; IPC `state.mode`
+    = `resize`, shown as a pill in the bar). Pointer resizes of a tile (SSD
+    border, mod+drag, a CSD client's own border) drag the tile's split
+    lines live (`TileDragGrab`, `start_tile_drag` / `tile_drag_to`;
+    `pancake::resize_toward_clamped` stops at the 120 px minimum) instead
+    of resizing freely: that cleared the fill and `reconcile_locked_tiles`
+    floated the window out (user, 2026-12-07: "they break off from their
+    tiling"). Dragging a tile by its title bar still floats it out.
+    mod+space `tile-focus-toggle`,
+    mod+shift+space float, mod+f fullscreen, mod+shift+q close, mod+d
+    launcher (mod+a too), mod+shift+c reload, mod+shift+e the bar's power
+    page. Viewfinder toggle moved to mod+z (mod+v is splitv).
+    Workspaces = saved frames: mod+N `frame-go N`, mod+shift+N
+    `move-to-frame N` (the window's home moves into the frame's largest
+    free part, `shot_nav::free_spot`; the shot closes up behind it and the
+    view stays), mod+0 = 10. A number not saved yet is made in the
+    **nearest empty screen** (`shot_nav::nearest_empty_frame`: grid of
+    screens edge to edge with the current frame, nothing reaching in, not
+    over another saved frame; distance counted in screens, ties right →
+    down → left → up), for both go and move. Saving moved to mod+ctrl+N.
   - Touchpad stages (`src/state/touch_stages.rs`, pure logic in
     `src/layout/shot_nav.rs`): a 3-finger pinch zooms freely and settles on
     release (`settle_stage`, biased to stay): Tiled (zoom 1, shot locked),
     Viewfinder (0.6, a *free* frame on the view centre: no steering grab, the
-    pointer stays usable for clicks/2-finger scroll), Map (< 0.5, any zoom).
+    pointer stays usable for clicks/2-finger scroll), Freeform (between 0.5
+    and `interact_min`: settles at their log midpoint, ~0.39 with
+    interact_min 0.3, anchored at the pointer; `shot_nav::freeform_zoom`;
+    user, 2026-12-07: a second detent before the Overview), Map = Overview
+    (below `interact_min`, any zoom; no Freeform range when interact_min is
+    off or ≥ 0.5).
     Thresholds: out of Tiled below 0.9, into Tiled from Viewfinder at 0.68 and
     from Map at 0.85. Over a locked shot a 3-finger swipe follows the fingers
     on a stiff leash (no momentum), then jumps to `snug_shot_toward` (nearest
@@ -472,21 +586,44 @@ Zones are only for a realistic test layout; the magnet ignores them.
     `restore_size`. Put down on leaving the overview or moving onto the bar.
     Live frame rects, not `snap_rect_for` (its stable rect lags a moving
     window).
+  - **Freeform and Overview** (user, 2026-12-07, replacing the one
+    "map"): zoomed out past the viewfinder, no frame. Freeform = above
+    driftwm's pick-mode threshold, windows take input as usual; Overview =
+    below it (`pick_mode()`, `DriftWm::in_overview`): windows take no
+    input, a click frames the window's shot, a drag moves it, a drag within
+    `OVERVIEW_GRIP` (10 screen px) inside an edge/corner resizes it
+    (`overview_resize_edge`, resize cursor on hover), Shift selects.
+    The Overview gets a faint black wash over table and windows (peak
+    alpha 0.16, eased in over the first 15% of zoom below `interact_min`;
+    `OVERVIEW_WASH` in `map_select.rs`; user, 2026-12-07: a subtle cue to
+    tell it from Freeform).
+    Threshold: `[zoom] interact_min = 0.3` in Pancake's config, moved with
+    the viewfinder zoom under shots (`DriftWm::interact_min`, via
+    `shot_nav::rescale`), so Freeform is ~30–50% and Overview below.
+    IPC `state.stage` = `tiled|full|preview|viewfinder|freeform|overview`
+    (`stage_name`); the bar shows it (Freeform: outlined windows, Overview:
+    small solid ones). User-facing "Overview" now means this stage; the
+    viewfinder's level 0 (called Overview in the prototype and in code,
+    `ViewfinderLevel::Overview`, IPC `viewfinder overview`) is shown as
+    "Viewfinder".
   - Map selection (`src/state/map_select.rs`, grab
     `src/grabs/map_select_grab.rs`, geometry `src/layout/selection.rs`,
     tests `src/tests/map_select.rs`). User, 2026-12-06: the **map** is for
     overview and mass reorganizing; the viewfinder only for moving among
-    things / to new space, so this works only in the map (`in_map`: shots
-    on, no viewfinder, zoom < 1). Mod + left, taken ahead of pick mode:
-    drag on empty table = rectangle, selects windows ≥50% inside (Shift
-    adds); click a window = add/remove it; click empty table = clear; drag
+    things / to new space, so this works only in the **Overview** stage
+    (`in_overview`; not Freeform, where Shift+click belongs to apps). **Shift** + left (user, 2026-12-07: was
+    mod; Shift has no other use in the map), taken ahead of pick mode:
+    drag on empty table = rectangle, adds windows ≥50% inside; click a
+    window = add/remove it; click empty table = clear; drag
     a selected window = move the whole selection (stacking kept), put down
     with `tabletop::snap_move` on the set's bounding box; drag an
-    unselected window = it plus its flush snap cluster. Accent ring
+    unselected window = it plus its flush snap cluster. With a selection
+    no key is needed: a plain drag on a selected window moves it, a plain
+    click clears it, and a plain press anywhere else clears it and goes on
+    as usual (`MapSelectGrab::plain`). Accent ring
     beside selected windows (nothing over their content), see-through
     tinted band, drawn from `viewfinder_overlay` when no viewfinder is up. The selection is not a
     group: `map_select_refresh` (each refresh) drops it once the map goes.
-    A press taints the mod tap, so Super+click never fires zoom-to-fit.
   - Preset-size snapping (`src/layout/tabletop.rs`): preset extent
     `f·(T − 2·inset + gap) − gap` (the tiler's split). A ResizeGrab edge no
     neighbour caught snaps to ⅓/½/⅔/1 across or ½/1 down within the same
@@ -511,7 +648,7 @@ Zones are only for a realistic test layout; the magnet ignores them.
   - **One big table, no workspaces** (user, 2026-12-05): no preset bookmarks;
     frames are saved by number. `frame-save [N]` / `frame-go N` /
     `frame-forget [N]` (`src/state/saved_frames.rs`, stored as bookmarks) —
-    mod+shift+N / mod+N; mod+shift+= saves to the lowest free number,
+    mod+ctrl+N / mod+N (mod+shift+N moves the focused window there); mod+shift+= saves to the lowest free number,
     mod+shift+- forgets the current frame's number. A frame keeps one number
     (saving under another drops the old). Bar (ext/workspaces, `sort-by-id`):
     the numbers then a "+" (`NEW_WORKSPACE`, id 999999, advertised by
@@ -546,7 +683,12 @@ Zones are only for a realistic test layout; the magnet ignores them.
     Maximize is a toggle since clients never see the maximized state. A
     window opening over a locked shot joins it even if it asks to start
     maximized. A close's focus follow never leaves the locked shot
-    (`pancake_follow_focus`; last window closed = empty shot). Minimize puts
+    (`pancake_follow_focus`; last window closed = empty shot). With no
+    tiled shot, a close's follow target (parent, or a snapped/overlapping
+    neighbour) that is not fully on screen is dropped
+    (`pancake_follow_would_move`), so the fallback focuses a visible window
+    or nothing and the view stays: going to it locked its shot (user,
+    2026-12-07: closing a window must not zoom into another). Minimize puts
     a tile back on the table (`pancake_put_back` → `float_out_of_lock`).
     Keyboard zoom in/out steps the viewfinder when it is up. zoom-to-fit
     (bound to the mod key tapped alone, user 2026-12-05) =
@@ -560,6 +702,15 @@ Zones are only for a realistic test layout; the magnet ignores them.
     `EverythingReturn` way back (second tap returned to the mode and place
     the first left, kept across map panning, dropped on focus change, also
     left by a pinch out), which kept landing in old or empty places.
+    **Two taps = there and back** (user, 2026-12-07): a second tap with
+    nothing done in between goes back exactly where the first left (a
+    locked shot, the mouse viewfinder or its preview, the touchpad's
+    viewfinder stage, or a Freeform/Overview view), in both directions
+    (`mod_tap_back`, `ModTapBack`). Anything in between drops it: a
+    non-modifier key, button, scroll, swipe/pinch, touch or pen
+    (`interrupts_mod_tap` in `process_input_event`), a window opening, or
+    the pointer moved > 48 screen px since the first tap (pointing at
+    another shot; then the tap zooms into that one as above).
   - Session restore: `[session] restore_windows = "relaunch"` in
     `config/driftwm.toml` (user, 2026-12-05). driftwm's default (`true`) brought
     windows open at logout back as blank stand-ins that only relaunch when
@@ -597,6 +748,22 @@ Zones are only for a realistic test layout; the magnet ignores them.
     the windows, dot-grid table, map height follows the table's shape.
     The minimap is just the map, no text but the frame badges (user,
     2026-12-06: header, status line and key hints removed as excess).
+    **Live** (user, 2026-12-07: "clones of the actual windows instead of
+    empty icon frames"): while the popover is mapped, `Frames` is polled
+    every 33 ms (the view and windows move as you pan or drag), and every
+    250 ms a worker thread captures each window with the existing IPC
+    `Screenshot` `Window` target (≈1–2 ms each, at ~1.25× the map scale ×
+    HiDPI) into `$XDG_RUNTIME_DIR/pancake/minimap/<id>.png`; the pictures
+    are drawn fitted into the windows' home rects (a tiled window's picture
+    has its tile's shape). App icons only until a window's first picture.
+    No compositor change needed.
+    Hover (user, 2026-12-07): the whole top-left corner opens it, from the
+    screen corner to the "+", bar margins included (decided by pointer x in
+    `Bar.add_edge_clicks` → `Frames.hover_at`). Over the mode button nothing
+    is highlighted; over a number / "+" its frame is; gaps keep the last.
+    The mode label is a homogeneous `Gtk.Stack` of every mode name, so
+    Map/Viewfinder/Tiled all take the same width and a mode change never
+    moves the numbers out from under the pointer.
     "+" is dimmed when the view is saved already (a click then flashes
     its number); a new number flashes on save.
     IPC gotcha (it was why clicking a window did nothing): the `Focus`
@@ -616,7 +783,10 @@ Zones are only for a realistic test layout; the magnet ignores them.
     Settings (gnome-control-center with XDG_CURRENT_DESKTOP=GNOME), Lock
     (only if swaylock/gtklock/hyprlock is installed: none is on the
     user's machine), Power page (Suspend; Restart/Power Off/Log Out ask
-    a second click, via logind / `action quit`); volume slider (wpctl,
+    a second click, via logind / `action quit`; arming changes the row in
+    place, same height: rebuilding the list resized the popover under the
+    pointer and the confirming click was lost, so logging out took three
+    clicks, user 2026-12-07); volume slider (wpctl,
     `pactl subscribe`; output picker page), brightness slider (sysfs read,
     logind `SetBrightness`, no root); tiles Wi-Fi (nmcli, `nmcli monitor`;
     list page shows cached networks then rescans; secured unknown network
@@ -665,6 +835,64 @@ Zones are only for a realistic test layout; the magnet ignores them.
     gnome-keyring libnotify python3-cairo. Not run live here (the auto-mode
     classifier refused unpacked gamma/DPMS tools): swaylock, swayidle,
     wlsunset, wlopm.
+    **Microphone tile** (2026-12-07, user: "implement ../mic-array in the
+    quick menu"): the Focused Mic engine (`~/Projects/mic-array`, systemd
+    user service, D-Bus `local.FocusedMic` /local/FocusedMic
+    `local.FocusedMic1`) gets the GNOME extension's tile in the bar:
+    `FocusedMic` (name watched, so engine restarts are followed), tile click
+    = SetMode wide ↔ voices, arrow = page `mic` with `SoundMap` (`SoundField`:
+    the laptop in faint perspective from the seat; each sound is one line, the
+    row's cone of confusion cut by a plane LIFT·cos d above the top edge, a
+    hyperbola that bends beside the mic row and opens toward the sound's side,
+    one arm in front, one behind (arms a fixed length along the two
+    directions, so at ±90 they close into one line along the row; glow too), so sounds read )))|((( (user, 2026-12-07:
+    dots hid that a sound may be in front or behind; one line per sound, the
+    further right the further right it bends); behind the lines a glow
+    sheet from the engine's `DirectionMap(ad)` signal (SRP-PHAT score per 2°,
+    10 Hz, sent only while Monitor is on; published even when the activity
+    gate is shut so steady sounds show; added to ~/Projects/mic-array
+    2026-12-07): strips between neighbouring lines, floor 0.22, full at 0.72,
+    eased per frame; mic dots at the engine's MIC_X on a 293 mm lid. Click a
+    line = Select, else SetDirection; Monitor every 2 s while the page
+    shows), Follow you / Follow voices / Noise cleanup / Listen / Replay;
+    howl and track-lost events become notifications. Tile only while the
+    engine runs. Settings + voice enrolment: `bar/pancake-mic-settings`
+    (libadwaita port of the extension's prefs.js/enrolment.js, a separate
+    process so Adw never styles the bar; `--enrol` goes straight to
+    teaching). Not packaged for Nix (no mic array there).
+    Seen 2026-12-07: over a locked shot the settings window opens beside
+    the shot instead of joining it (gnome-calculator joins); not looked into.
+    **Presence** (2026-12-07): the X1 Nano's Intel Sensor Hub has five
+    custom sensors (`HID-SENSOR-2000e1.*`), unbound because Fedora's kernel
+    lacks `CONFIG_HID_SENSOR_CUSTOM_SENSOR`. `presence/` holds the upstream
+    `hid-sensor-custom.c` (v7.3.4) as a DKMS package and
+    `install-presence-driver.sh` (sudo; kernel-devel from koji once the
+    running kernel leaves the repos; udev rule
+    `/etc/udev/rules.d/70-pancake-presence.rules` writes `enable_sensor=1`
+    on bind, since the sensors start switched off). With the driver
+    (2026-12-07) the five identify as: .2 "Vendor 300 / XtMin Sensor" (LUID
+    80E8012C014D0002; standard human presence 0x2004b1 + proximity 0x2004b2
+    fields), .3 INTEL_GPIO, .4 "Novelda AS / X4C007" (the UWB **radar**
+    chip; custom values 0x200544–6), .5/.6 "Lenovo user approach / leave
+    detection". None matches upstream's LISS table (that is the ST VL53L1
+    ToF on other ThinkPads), so no IIO "prox" appears. `session/pancake-presence`
+    therefore reads the hub sensor with field 0x2004b1 directly from
+    hid-sensor-custom sysfs (`input-N-2004b1/…-value`, world-readable), the
+    IIO "prox" device as fallback. Which field really follows the user is
+    not yet confirmed: `--watch` prints every custom input for a walk-away
+    test. **Checked 2026-12-07: 0x2004b1 does not follow the user** (0, and
+    distance 0, for 30 s with the user sitting in front); it goes non-zero
+    now and then, which arms the walk-away lock, so the screen locked
+    spontaneously. Keep auto-lock off until a field that tracks the user is
+    found. A separate `radar-presence.service` (~/.config/systemd/user,
+    `~/.local/share/radar-presence/presenced.py`, XeThru via /dev/hidraw1)
+    also exists; it currently can't open the hidraw device, so it does
+    nothing. Polls 0.5 s: away 20 s → `loginctl lock-session`, +20 s → `wlopm
+    --off`; back → `wlopm --on`; never locks before it has seen someone;
+    status in `$XDG_RUNTIME_DIR/pancake-presence.json`, auto-lock switch in
+    `$XDG_STATE_HOME/pancake/presence` (bar tile "Walk-Away Lock").
+    `pancake-idle` stretches its timers to 30/31 min when a sensor is there.
+    `PANCAKE_PRESENCE_SENSOR=<dir>` fakes the sensor for tests.
     Known gaps: the bar and dock only appear on one monitor; no screen
     recording; no display-arrangement UI beyond the scale stepper.
     Test hook: `gapplication action org.pancake.Bar open "'qs'"` (qs, wifi,
@@ -735,7 +963,11 @@ Zones are only for a realistic test layout; the magnet ignores them.
   - Venn case covered by tests (`src/tests/window_shots.rs`): chat between A
     and B tiles right of A / left of B, swipes go A+chat ↔ chat+B, go-to
     takes it with a neighbour, the aim assist offers both shots.
-  - Opening windows (`pancake_window_opened`): the first goes to its shot;
+  - Opening windows (`pancake_window_opened`): in Freeform/Overview
+    (`in_map`) a new window stays where placed and only takes focus, and an
+    activation within 1.5 s of an open only focuses too (user, 2026-12-07:
+    opening a window in Freeform zoomed into a tiled shot); otherwise the
+    first goes to its shot;
     windows within 1.5 s of another (autostart, restore) and relaunched
     windows (`adopt_relaunched`) stay where placed and are kept out of the
     locked shot (`LockedShot::leave_out`), so a login doesn't pile every app
@@ -761,7 +993,42 @@ Zones are only for a realistic test layout; the magnet ignores them.
     premultiplied, so a straight `[1,1,1,0.08]` came out near-solid white;
     that was the band bug. One accent, a calm blue (`overlay::ACCENT`).
     Windows get a 2 px ring 3 px outside them that follows the decoration
-    corner radius, never a fill over their content. Elements are cached per
+    corner radius, never a fill over their content. **Silhouettes**
+    (user, 2026-12-07: overlapping rings hid what was being done; then:
+    only for groups of *selected* windows): `overlay::ring_outlines` takes
+    just the ringed windows (in the shot, or the map selection); those that
+    overlap or sit within `RING_MERGE` side by side get one outline round
+    the group's outer edge, nothing in seams or over the group's windows.
+    Unselected windows never group and never hide a ring, so a lone
+    selected window's ring shows whole, over its neighbours too. How: each
+    ring is left out inside the group's shape (windows grown by RING_GAP,
+    a bridge per seam with its own outline so the line runs straight across,
+    and the square where seams cross if windows lie all round it, not an
+    L's inside corner). Inside corners of the silhouette (a step between
+    offset windows, edges of overlapping windows crossing, an L) are round
+    (user, 2026-12-07): `inside_corners` finds grid points of the group's
+    union with three of four cells covered; a quarter-circle line joins
+    the two lines (radius window radius + gap + width, less on short
+    edges, none with square windows; the straight lines are left out in the
+    square between corner and arc centre). The pocket between the arc and
+    the windows gets a **shade** (`OverlayShape::shade`, `Shade`,
+    `overlay.glsl` `u_shade`): drawn in the shadow colour only as dark as it
+    takes for the windows' real drop shadows there (erf edge model; windows
+    passed as occluders with a negative radius) to look as deep as at the
+    ring gap's distance from a straight edge, so the gap's grey rounds the
+    corner with the line and fades to nothing where the shadow is already
+    that dark. User, 2026-12-07: the bare arc left a light sharp-cornered
+    patch; filling it solid blue was wrong too ("filling in the drop shadow
+    looking stuff", "more seamless"). `ring_outlines` takes the shadows on
+    screen (`Shade::windows(zoom, decorations.shadow)`, none when shadows
+    are off); pixel test `inside_corners_over_real_shadows` draws real
+    shadows. `OverlayShape::with_occluders` (8 rounded rects,
+    per-rect radius) → `overlay.glsl` `u_occ0..7`, `u_occ_r0/1`. Rings are
+    opaque so band pieces drawn twice don't show. Very large snapped grids
+    can exceed 8 occluders per ring (the smallest drop out). Pixel tests in
+    `overlay_pixels.rs` (pile, seam, quarters, L, lone window, offset
+    step, overlap fillets; run them with `podman run -e OVERLAY_PNG=…`
+    directly, as `dev/cargo-fedora.sh` passes no environment). Elements are cached per
     slot (`RenderCache::overlay_elements`) so a still overlay adds no
     damage; flat `Solid` strips remain as the fallback without the shader.
     Pixel test: `src/tests/overlay_pixels.rs` (ignored lane,
