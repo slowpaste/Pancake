@@ -1,0 +1,9 @@
+{
+  "uuid": "pancake@pancake.dev",
+  "name": "Pancake",
+  "description": "The desktop as a table seen through a camera: zoom in to tile what is in the frame. Feasibility test of Pancake on GNOME; needs the Pancake mutter patch for windows off the monitor.",
+  "shell-version": ["51"],
+  "session-modes": ["user", "unlock-dialog"],
+  "settings-schema": "org.gnome.shell.extensions.pancake",
+  "url": ""
+}

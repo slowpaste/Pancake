@@ -1,0 +1,5 @@
+#!/bin/sh
+# Call dev.pancake.Shell in the headless test session: gnome/test/pc METHOD [ARGS...]
+. /tmp/pancake-gnome-test/env
+m=$1; shift
+exec gdbus call --session -d dev.pancake.Shell -o /dev/pancake/Shell -m "dev.pancake.Shell.$m" -- "$@"

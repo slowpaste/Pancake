@@ -1,0 +1,114 @@
+diff --git a/src/core/constraints.c b/src/core/constraints.c
+index 54046ed..aa04975 100644
+--- a/src/core/constraints.c
++++ b/src/core/constraints.c
+@@ -1861,6 +1861,7 @@ constrain_to_single_monitor (MetaWindow         *window,
+    */
+   if (window->type == META_WINDOW_DESKTOP ||
+       window->type == META_WINDOW_DOCK ||
++      window->display->allow_offscreen_windows ||
+       meta_monitor_manager_get_num_logical_monitors (monitor_manager) == 1 ||
+       !window->require_on_single_monitor ||
+       client_driven_interactive_move ||
+@@ -1892,6 +1893,7 @@ constrain_fully_onscreen (MetaWindow         *window,
+   if (window->type == META_WINDOW_DESKTOP ||
+       window->type == META_WINDOW_DOCK    ||
+       meta_window_is_fullscreen (window)  ||
++      window->display->allow_offscreen_windows ||
+       !window->require_fully_onscreen     ||
+       info->is_user_action                ||
+       mtk_rectangle_is_empty (&info->current) ||
+@@ -1956,6 +1958,7 @@ constrain_titlebar_visible (MetaWindow         *window,
+   if (window->type == META_WINDOW_DESKTOP ||
+       window->type == META_WINDOW_DOCK    ||
+       meta_window_is_fullscreen (window)  ||
++      window->display->allow_offscreen_windows ||
+       !window->require_titlebar_visible   ||
+       unconstrained_user_action           ||
+       user_nonnorthern_resize             ||
+@@ -2040,6 +2043,7 @@ constrain_partially_onscreen (MetaWindow         *window,
+    */
+   if (window->type == META_WINDOW_DESKTOP ||
+       window->type == META_WINDOW_DOCK    ||
++      window->display->allow_offscreen_windows ||
+       mtk_rectangle_is_empty (&info->current) ||
+       meta_window_get_placement_rule (window))
+     return TRUE;
+diff --git a/src/core/display-private.h b/src/core/display-private.h
+index 9460158..d37cfa3 100644
+--- a/src/core/display-private.h
++++ b/src/core/display-private.h
+@@ -93,6 +93,11 @@ struct _MetaDisplay
+    */
+   guint mouse_mode : 1;
+ 
++  /* Normal windows may be placed anywhere, off every monitor too (see
++   * meta_display_set_allow_offscreen_windows()).
++   */
++  guint allow_offscreen_windows : 1;
++
+   /*< private-ish >*/
+   GHashTable *stamps;
+   GHashTable *wayland_windows;
+diff --git a/src/core/display.c b/src/core/display.c
+index 45b860e..463c9ec 100644
+--- a/src/core/display.c
++++ b/src/core/display.c
+@@ -2323,6 +2323,39 @@ meta_display_get_focus_window (MetaDisplay *display)
+   return display->focus_window;
+ }
+ 
++/**
++ * meta_display_set_allow_offscreen_windows:
++ * @display: a #MetaDisplay
++ * @allow: whether normal windows may be placed off every monitor
++ *
++ * Lets a shell that keeps windows on a surface larger than the monitors
++ * (and pans and zooms a view of it) place normal windows anywhere: the
++ * constraints that keep a window on a single monitor, on the work area or
++ * with its titlebar visible are skipped while this is set. Maximized,
++ * tiled and fullscreen windows still fill their monitor. Turning it off
++ * moves nothing; windows are constrained again the next time they are
++ * moved or resized.
++ */
++void
++meta_display_set_allow_offscreen_windows (MetaDisplay *display,
++                                          gboolean     allow)
++{
++  display->allow_offscreen_windows = !!allow;
++}
++
++/**
++ * meta_display_get_allow_offscreen_windows:
++ * @display: a #MetaDisplay
++ *
++ * Returns: whether normal windows may be placed off every monitor, see
++ *   meta_display_set_allow_offscreen_windows()
++ */
++gboolean
++meta_display_get_allow_offscreen_windows (MetaDisplay *display)
++{
++  return display->allow_offscreen_windows;
++}
++
+ /**
+  * meta_display_clear_mouse_mode:
+  * @display: a #MetaDisplay
+diff --git a/src/meta/display.h b/src/meta/display.h
+index 443d3b7..1f7cd62 100644
+--- a/src/meta/display.h
++++ b/src/meta/display.h
+@@ -96,6 +96,13 @@ MetaCompositor *meta_display_get_compositor  (MetaDisplay *display);
+ META_EXPORT
+ MetaWindow *meta_display_get_focus_window (MetaDisplay *display);
+ 
++META_EXPORT
++void meta_display_set_allow_offscreen_windows (MetaDisplay *display,
++                                               gboolean     allow);
++
++META_EXPORT
++gboolean meta_display_get_allow_offscreen_windows (MetaDisplay *display);
++
+ META_EXPORT
+ gboolean meta_display_xserver_time_is_before (MetaDisplay *display,
+                                               guint32      time1,

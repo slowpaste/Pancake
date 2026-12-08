@@ -2,4 +2,5 @@
 FROM registry.fedoraproject.org/fedora:45
 RUN dnf -y install rust cargo clippy rustfmt pkg-config gcc libseat-devel libdisplay-info-devel \
       libinput-devel mesa-libgbm-devel libxkbcommon-devel wayland-devel systemd-devel \
-      pixman-devel libdrm-devel mesa-libEGL-devel && dnf clean all
+      pixman-devel libdrm-devel mesa-libEGL-devel \
+      rust-std-static-wasm32-unknown-unknown && dnf clean all

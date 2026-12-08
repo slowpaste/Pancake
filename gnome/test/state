@@ -1,0 +1,9 @@
+#!/bin/sh
+# Print the headless test session's Pancake state, one window per line.
+"$(dirname "$0")/pc" State | python3 -c "
+import json, sys, ast
+d = json.loads(ast.literal_eval(sys.stdin.read())[0])
+print(d['stage'], round(d['zoom'], 3), 'centre', d['center'], 'focus', d['focus'])
+for w in d['windows']:
+    print('  %-22s table %s' % (w['title'][:22], w['table']))
+"

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.pancake" path="/org/gnome/shell/extensions/pancake/">
+    <key name="viewfinder-zoom" type="i">
+      <default>60</default>
+      <range min="20" max="95"/>
+      <summary>Viewfinder zoom (percent)</summary>
+    </key>
+    <key name="interact-min" type="d">
+      <default>0.3</default>
+      <summary>Zoom below which windows take no input (the Overview)</summary>
+    </key>
+    <key name="pancake-toggle" type="as">
+      <default><![CDATA[['<Super>z']]]></default>
+      <summary>Toggle between the tiled shot and the viewfinder</summary>
+    </key>
+    <key name="pancake-zoom-in" type="as">
+      <default><![CDATA[['<Super>equal']]]></default>
+      <summary>Zoom in one stage</summary>
+    </key>
+    <key name="pancake-zoom-out" type="as">
+      <default><![CDATA[['<Super>minus']]]></default>
+      <summary>Zoom out one stage</summary>
+    </key>
+  </schema>
+</schemalist>

@@ -1,0 +1,48 @@
+diff --git a/src/compositor/meta-window-group.c b/src/compositor/meta-window-group.c
+index baa4d9a..9e0e747 100644
+--- a/src/compositor/meta-window-group.c
++++ b/src/compositor/meta-window-group.c
+@@ -29,7 +29,42 @@ static void
+ meta_window_group_cull_unobscured (MetaCullable *cullable,
+                                    MtkRegion    *unobscured_region)
+ {
+-  meta_cullable_cull_unobscured_children (cullable, unobscured_region);
++  ClutterActor *actor = CLUTTER_ACTOR (cullable);
++  ClutterActor *stage = clutter_actor_get_stage (actor);
++  graphene_matrix_t actor_to_stage, stage_to_actor;
++  g_autoptr (MtkRegion) region = NULL;
++
++  /* The unobscured region comes in stage coordinates. A shell may scale and
++   * move the whole window group (a zoomable view of the windows); then the
++   * region has to be taken into the group's coordinates before the
++   * children subtract what they obscure, as the paint does for the redraw
++   * clip. Without this, windows and backgrounds are culled where they would
++   * be untransformed.
++   */
++  if (!unobscured_region || !stage)
++    {
++      meta_cullable_cull_unobscured_children (cullable, unobscured_region);
++      return;
++    }
++
++  clutter_actor_get_relative_transformation_matrix (actor, stage,
++                                                    &actor_to_stage);
++  if (graphene_matrix_is_identity (&actor_to_stage))
++    {
++      meta_cullable_cull_unobscured_children (cullable, unobscured_region);
++      return;
++    }
++
++  if (!graphene_matrix_is_2d (&actor_to_stage) ||
++      !graphene_matrix_inverse (&actor_to_stage, &stage_to_actor))
++    {
++      meta_cullable_cull_unobscured_children (cullable, NULL);
++      return;
++    }
++
++  region = mtk_region_apply_matrix_transform_expand (unobscured_region,
++                                                     &stage_to_actor);
++  meta_cullable_cull_unobscured_children (cullable, region);
+ }
+ 
+ static void

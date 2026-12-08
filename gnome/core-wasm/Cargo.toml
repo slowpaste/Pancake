@@ -1,0 +1,25 @@
+[package]
+name = "pancake-core-wasm"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "pancake-core for the GNOME Shell extension, as WebAssembly with a JSON call interface"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# The shared core lives in the driftwm fork (a sibling checkout), so driftwm
+# stays self-contained; both bases build the same source.
+pancake-core = { path = "../../../driftwm/pancake-core" }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]
