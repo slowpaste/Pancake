@@ -117,6 +117,9 @@ export const snapMove = (rect, others, screen, inset, gap, threshold) =>
 export const nearestPreset = (v, axis, extent, inset, gap, threshold) =>
     call('nearest_preset', {v, axis, extent, inset, gap, threshold});
 
+/** `rect` split in two along its longer side, `gap` apart: [kept, given] (right or bottom). */
+export const split = (rect, gap) => call('split', {rect, gap});
+
 export function smoothstep(x) {
     const t = Math.min(1, Math.max(0, x));
     return t * t * (3 - 2 * t);

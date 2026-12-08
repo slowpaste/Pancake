@@ -354,6 +354,9 @@ Zones are only for a realistic test layout; the magnet ignores them.
   remembers the tiling. Tabletop snapping: `_snapDown` on `grab-op-end`
   and Overview drops; grid origin `_origin` follows re-bases and the work
   area's corner. Scenarios `scenario-memory.sh`, `scenario-snap.sh`.
+  Windows joining a locked shot on GNOME: `_windowOpenedInLock` (split the
+  last focused tile, `pancake::split`), `_windowLeftLock` on `unmanaging`
+  (re-tile the rest over the frame). `scenario-join.sh`.
   `gnome/test/scenario-session.sh` checks it; GDM greeter compared stock
   vs patched headless (same). Install/undo: `gnome/install-native.sh`,
   `gnome/uninstall-native.sh` (`--user` = extension only; the user part is

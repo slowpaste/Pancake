@@ -40,8 +40,9 @@ back on it; driftwm uses the same functions), remembered tilings and twins
 become its homes on letting go; any other set's tiling comes back next
 time), and tabletop snapping (`snap_move`, `nearest_preset`) when a mutter
 move/resize (`grab-op-end`) or an Overview drag ends, the screen grid kept
-in step with re-bases (`_origin`). Not yet: saved frames, rings, windows
-joining a locked shot.
+in step with re-bases (`_origin`), and windows joining a locked shot (a
+window opened over it splits the last focused tile with `split`; a closed
+one gives its space back). Not yet: saved frames, rings.
 
 ## Pieces
 
@@ -97,7 +98,7 @@ stays); minimum sizes: `test/scenario-minsize.sh`; viewfinder landing:
 `test/scenario-landing.sh` (D-Bus `Fling dx dy ms` is a swipe lifted while
 moving; `Swipe` one whose fingers stopped); tile memory:
 `test/scenario-memory.sh`; snapping: `test/scenario-snap.sh` (calls
-`_snapDown` directly: a real grab op isn't driven headless).
+`_snapDown` directly: a real grab op isn't driven headless); joining/leaving a shot: `test/scenario-join.sh`.
 
 ## Test without touching the session
 

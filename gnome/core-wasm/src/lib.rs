@@ -10,7 +10,7 @@ use pancake_core::SnapRect;
 use pancake_core::aim_assist::{PAN_STRENGTH, assist};
 use pancake_core::framing::{least_motion_frame, tile_in_view};
 use pancake_core::landing::{Landing, release_landing, shot_near_where};
-use pancake_core::pancake::select_shot;
+use pancake_core::pancake::{select_shot, split};
 use pancake_core::tabletop::{HEIGHT_FRACTIONS, WIDTH_FRACTIONS, nearest_preset, snap_move};
 use pancake_core::tile_memory::{TileMemory, is_twin};
 use pancake_core::shot_nav::{
@@ -268,6 +268,10 @@ fn call(req: &Value) -> R<Value> {
                 num(req, "gap")?,
                 num(req, "threshold")?
             ))
+        }
+        "split" => {
+            let (a, b) = split(rect(req.get("rect").ok_or("missing `rect`")?)?, num(req, "gap")?);
+            json!([out(&a), out(&b)])
         }
         "is_twin" => json!(is_twin(&rects(req, "homes")?, &rects(req, "tiles")?)),
         "tm_remember" => {

@@ -27,7 +27,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {Stage, mapBelow, freeformZoom, rescale, settleStage, smoothstep, selectShot, tileInView,
     leastMotionFrame, swipeNext, reverses, SWIPE_MIN, shotNear, assist, releaseLanding, isTwin,
-    tmRemember, tmRecall, tmForget, tmRetain, snapMove, nearestPreset} from './core.js';
+    tmRemember, tmRecall, tmForget, tmRetain, snapMove, nearestPreset, split} from './core.js';
 
 /** Tiles' gap and the inset from the frame's edge, as driftwm's defaults. */
 const GAP = 8;
@@ -126,6 +126,7 @@ export default class PancakeExtension extends Extension {
 
         global.stage.connectObject('captured-event', (_a, e) => this._onCaptured(e), this);
         global.display.connectObject('window-created', (_d, w) => this._windowCreated(w), this);
+        global.display.connectObject('notify::focus-window', () => this._focusChanged(), this);
         global.display.connectObject('grab-op-end', (_d, w, op) => this._grabOpEnded(w, op), this);
         Main.layoutManager.connectObject('monitors-changed', () => this._workAreaChanged(), this);
         global.display.connectObject('workareas-changed', () => this._workAreaChanged(), this);
@@ -531,7 +532,9 @@ export default class PancakeExtension extends Extension {
             w.raise();
         });
         const center = {x: frame.x + frame.w / 2, y: frame.y + frame.h / 2};
-        this._lock = {windows: new Set(shot.map(s => s.w)), center, frame, trail, twin};
+        this._lock = {windows: new Set(), center, frame, trail, twin, lastFocus: null};
+        for (const s of shot)
+            this._joinLock(s.w);
         shot[shot.length - 1].w.activate(global.get_current_time());
         this._flyTo(center, 1);
         return true;
@@ -544,7 +547,7 @@ export default class PancakeExtension extends Extension {
         frame = {...frame, x: frame.x + dx, y: frame.y + dy};
         this._shiftTrail(trail, dx, dy);
         const center = {x: frame.x + frame.w / 2, y: frame.y + frame.h / 2};
-        this._lock = {windows: new Set(), center, frame, trail, twin: true};
+        this._lock = {windows: new Set(), center, frame, trail, twin: true, lastFocus: null};
         this._flyTo(center, 1);
     }
 
@@ -561,6 +564,71 @@ export default class PancakeExtension extends Extension {
         return {x: cx - wa.w / 2, y: cy - wa.h / 2, w: wa.w, h: wa.h};
     }
 
+    /** `w` is in the locked shot: watched, so closing it gives its space back. */
+    _joinLock(w) {
+        this._lock.windows.add(w);
+        w.connectObject('unmanaging', () => this._windowLeftLock(w), this);
+    }
+
+    _focusChanged() {
+        const f = global.display.focus_window;
+        if (this._lock && f && this._lock.windows.has(f))
+            this._lock.lastFocus = f;
+    }
+
+    /**
+     * A window opened over the locked shot joins it, as in a tiling WM: the
+     * most recently focused tile (else the last) is split along its longer
+     * side and the new window takes the right or bottom half. Its home is
+     * where mutter placed it. Dialogs and other transients stay floating.
+     */
+    _windowOpenedInLock(w) {
+        const lock = this._lock;
+        if (!lock || lock.windows.has(w) || w.get_window_type() !== Meta.WindowType.NORMAL ||
+            w.get_transient_for() || !this._windows().includes(w))
+            return;
+        const tiles = [...lock.windows];
+        const host = lock.lastFocus && lock.windows.has(lock.lastFocus)
+            ? lock.lastFocus : tiles[tiles.length - 1];
+        let given;
+        if (host) {
+            const [kept, rest] = split(this._rectOf(host), GAP);
+            this._place(host, kept);
+            given = rest;
+        } else {
+            const f = lock.frame;
+            given = {x: f.x + INSET, y: f.y + INSET, w: f.w - 2 * INSET, h: f.h - 2 * INSET};
+        }
+        this._homes.set(w, this._rectOf(w));
+        if (w.is_maximized())
+            w.unmaximize();
+        this._place(w, given);
+        this._joinLock(w);
+        w.activate(global.get_current_time());
+    }
+
+    /**
+     * A window in the locked shot is closing: the rest are tiled again over
+     * the frame, keeping their arrangement; the last one leaves an empty shot.
+     */
+    _windowLeftLock(w) {
+        const lock = this._lock;
+        if (!lock || !lock.windows.has(w))
+            return;
+        w.disconnectObject(this);
+        lock.windows.delete(w);
+        this._homes.delete(w);
+        this._placed.delete(w);
+        if (lock.lastFocus === w)
+            lock.lastFocus = null;
+        const rest = [...lock.windows];
+        if (rest.length === 0)
+            return;
+        const tiles = tileInView(rest.map(r => this._rectOf(r)), rest.map(r => this._minOf(r)),
+            lock.frame, INSET, GAP);
+        rest.forEach((r, i) => this._place(r, tiles[i]));
+    }
+
     /**
      * Let go of the locked shot. A twin's homes become its tiles as they are
      * now (resized, swapped), so the table keeps showing the tiling; any
@@ -572,6 +640,8 @@ export default class PancakeExtension extends Extension {
         if (!lock)
             return;
         this._lock = null;
+        for (const w of lock.windows)
+            w.disconnectObject(this);
         const open = new Set(this._windows());
         const tiled = [...lock.windows].filter(w => open.has(w));
         if (!lock.twin) {
@@ -590,6 +660,13 @@ export default class PancakeExtension extends Extension {
     }
 
     _windowCreated(w) {
+        if (this._lock && this._zoom >= 0.999 && !this._target) {
+            const id = w.connect('shown', () => {
+                w.disconnect(id);
+                this._windowOpenedInLock(w);
+            });
+            return;
+        }
         // Zoomed out, a new window opens where the view shows it (mutter
         // placed it on the monitor in real coordinates).
         if (this._zoom >= 0.999)
