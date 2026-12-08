@@ -27,7 +27,8 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {Stage, mapBelow, freeformZoom, rescale, settleStage, smoothstep, selectShot, tileInView,
     leastMotionFrame, swipeNext, reverses, SWIPE_MIN, shotNear, assist, releaseLanding, isTwin,
-    tmRemember, tmRecall, tmForget, tmRetain, snapMove, nearestPreset, split} from './core.js';
+    tmRemember, tmRecall, tmForget, tmRetain, snapMove, nearestPreset, split, nearestEmptyFrame,
+    freeSpot} from './core.js';
 
 /** Tiles' gap and the inset from the frame's edge, as driftwm's defaults. */
 const GAP = 8;
@@ -59,6 +60,10 @@ const REAIM = 1 / 40;
 const COAST_S = 0.3;
 /** How long a rect sent to a client stands in for its own (see `_rectOf`). */
 const PLACED_MS = 600;
+/** Saved frames by number: Super+Alt+N goes, +Shift moves the focused window, +Ctrl saves (0 = 10). */
+const FRAME_NUMBERS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+/** Saved frame centres closer than this (px) are the same frame. */
+const SAME_FRAME = 2;
 
 const DBUS_XML = `
 <node>
@@ -112,6 +117,9 @@ export default class PancakeExtension extends Extension {
         this._vpan = null; // a pan of the viewfinder's frame: {from, samples}
         this._aim = null; // the aim target last found: {at, n, target}
         this._homes = new Map(); // MetaWindow -> {x, y, w, h}
+        // Saved frames: number -> centre on the table (in memory; frames are
+        // screen-sized, as tiled shots are).
+        this._frames = new Map();
         this._placed = new Map(); // MetaWindow -> {r, until}: sent, not yet committed
         this._pinch = null;
         this._grab = null;
@@ -131,11 +139,18 @@ export default class PancakeExtension extends Extension {
         Main.layoutManager.connectObject('monitors-changed', () => this._workAreaChanged(), this);
         global.display.connectObject('workareas-changed', () => this._workAreaChanged(), this);
 
-        for (const [name, fn] of [
+        this._oneWorkspace();
+        this._keys = [
             ['pancake-toggle', () => this._toggle()],
             ['pancake-zoom-in', () => this._step(+1)],
             ['pancake-zoom-out', () => this._step(-1)],
-        ]) {
+            ...FRAME_NUMBERS.flatMap(n => [
+                [`frame-go-${n}`, () => this._frameGo(n)],
+                [`frame-move-${n}`, () => this._moveToFrame(n)],
+                [`frame-save-${n}`, () => this._frameSave(n)],
+            ]),
+        ];
+        for (const [name, fn] of this._keys) {
             Main.wm.addKeybinding(name, this._settings, Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
                 Shell.ActionMode.NORMAL, fn);
         }
@@ -168,8 +183,10 @@ export default class PancakeExtension extends Extension {
         global.stage.disconnectObject(this);
         global.display.disconnectObject(this);
         Main.layoutManager.disconnectObject(this);
-        for (const name of ['pancake-toggle', 'pancake-zoom-in', 'pancake-zoom-out'])
+        for (const [name] of this._keys)
             Main.wm.removeKeybinding(name);
+        this._keys = null;
+        this._workspacesBack();
         this._dropGrab();
         this._dbus.unexport();
         Gio.bus_unown_name(this._busName);
@@ -335,6 +352,8 @@ export default class PancakeExtension extends Extension {
             }
             const shift = r => ({...r, x: r.x + dx, y: r.y + dy});
             this._origin = shift(this._origin);
+            for (const [n, c] of this._frames)
+                this._frames.set(n, shift(c));
             if (this._lock) {
                 this._lock.center = shift(this._lock.center);
                 this._lock.frame = shift(this._lock.frame);
@@ -490,6 +509,9 @@ export default class PancakeExtension extends Extension {
 
     /** The screen-sized frame where tiling `shot` moves it least, clear of the rest. */
     _frameFor(shot) {
+        const saved = this._savedFrameOf(shot.map(s => s.w));
+        if (saved)
+            return saved;
         const wa = this._workArea();
         const strays = this._table().filter(t => !shot.some(s => s.w === t.w)).map(t => t.r);
         return leastMotionFrame(shot.map(s => s.r), shot.map(s => this._minOf(s.w)), strays,
@@ -502,13 +524,13 @@ export default class PancakeExtension extends Extension {
      * so the tiles are placed where they finally belong (a resize only lands
      * on the client's commit).
      */
-    _lockWindows(windows, trail = []) {
+    _lockWindows(windows, trail = [], given = null) {
         const pick = () => this._table().filter(t => windows.includes(t.w));
         if (pick().length === 0)
             return false;
         this._releaseLock();
         let shot = pick();
-        let frame = this._frameFor(shot) ?? this._frameCentredOn(shot);
+        let frame = given ?? this._frameFor(shot) ?? this._frameCentredOn(shot);
         const {dx, dy} = this._rebase({x: frame.x + frame.w / 2, y: frame.y + frame.h / 2});
         frame = {...frame, x: frame.x + dx, y: frame.y + dy};
         this._shiftTrail(trail, dx, dy);
@@ -562,6 +584,147 @@ export default class PancakeExtension extends Extension {
         const xs = shot.flatMap(s => [s.r.x, s.r.x + s.r.w]), ys = shot.flatMap(s => [s.r.y, s.r.y + s.r.h]);
         const cx = (Math.min(...xs) + Math.max(...xs)) / 2, cy = (Math.min(...ys) + Math.max(...ys)) / 2;
         return {x: cx - wa.w / 2, y: cy - wa.h / 2, w: wa.w, h: wa.h};
+    }
+
+    // ---- saved frames (workspaces on the one table) -------------------------
+
+    /** The screen-sized frame centred on `c`. */
+    _frameAround(c) {
+        const wa = this._workArea();
+        return {x: c.x - wa.w / 2, y: c.y - wa.h / 2, w: wa.w, h: wa.h};
+    }
+
+    /**
+     * Saved frames as navigation units: each with the windows of `table` it
+     * takes. Swipes and landing treat one as a perfect shot and never take
+     * part of one; a set that is exactly one is shot in its saved frame.
+     */
+    _units(table = this._table()) {
+        const rects = table.map(t => t.r);
+        return [...this._frames.values()].map(c => {
+            const frame = this._frameAround(c);
+            return {frame, set: selectShot(frame, rects)};
+        }).filter(u => u.set.length > 0);
+    }
+
+    /** The saved frame that takes exactly `windows`, if any. */
+    _savedFrameOf(windows) {
+        const table = this._table();
+        const want = table.flatMap((t, i) => windows.includes(t.w) ? [i] : []).join(',');
+        const u = this._units(table).find(u => [...u.set].sort((a, b) => a - b).join(',') === want);
+        return u?.frame ?? null;
+    }
+
+    /** Where the view's frame is now: the locked shot's, else the one centred in the view. */
+    _currentFrameCenter() {
+        return this._lock ? {...this._lock.center} : {...this._center};
+    }
+
+    /** Save the current frame as `n` (a frame keeps one number). */
+    _frameSave(n) {
+        const c = this._currentFrameCenter();
+        for (const [m, d] of [...this._frames])
+            if (m !== n && Math.hypot(d.x - c.x, d.y - c.y) < SAME_FRAME)
+                this._frames.delete(m);
+        this._frames.set(n, c);
+    }
+
+    /**
+     * A frame for `n`, not saved yet, made as Sway makes a workspace: the
+     * empty screen nearest the current frame (this one, if it is empty and
+     * nothing is being moved), leaving `moving` out of the count.
+     */
+    _makeFrame(n, moving = null) {
+        const here = this._frameAround(this._currentFrameCenter());
+        const rects = this._table().filter(t => t.w !== moving).map(t => t.r);
+        const taken = [...this._frames.values()].map(c => this._frameAround(c));
+        const f = nearestEmptyFrame(here, rects, taken, moving === null);
+        if (!f)
+            return null;
+        const c = {x: f.x + f.w / 2, y: f.y + f.h / 2};
+        this._frames.set(n, c);
+        return c;
+    }
+
+    /** Go to saved frame `n`: what it takes, tiled in it exactly (an empty one locks empty). */
+    _frameGo(n) {
+        const c = this._frames.get(n) ?? this._makeFrame(n);
+        if (!c)
+            return;
+        this._frameUp = false;
+        const frame = this._frameAround(c);
+        const shot = this._shotIn(frame);
+        if (shot.length > 0)
+            this._lockWindows(shot.map(s => s.w), [], frame);
+        else
+            this._lockEmpty(frame);
+        this._layoutOverlay();
+    }
+
+    /**
+     * Sway's `move container to workspace N`: the focused window's home moves
+     * into the free part of frame `n` (made in the nearest empty screen if
+     * not saved yet), so going there tiles it in. The view stays; a locked
+     * shot closes up behind it.
+     */
+    _moveToFrame(n) {
+        const w = global.display.focus_window;
+        if (!w || !this._windows().includes(w))
+            return;
+        const home = this._homes.get(w) ?? this._rectOf(w);
+        const c = this._frames.get(n) ?? this._makeFrame(n, w);
+        if (!c)
+            return;
+        const frame = this._frameAround(c);
+        if (selectShot(frame, [home]).length > 0)
+            return;
+        const inner = {x: frame.x + INSET, y: frame.y + INSET, w: frame.w - 2 * INSET, h: frame.h - 2 * INSET};
+        const others = this._table().filter(t => t.w !== w).map(t => t.r);
+        const spot = freeSpot(inner, {w: home.w, h: home.h}, others, GAP);
+        const dest = {...home, x: spot.x, y: spot.y};
+        if (this._lock?.windows.has(w))
+            this._windowLeftLock(w);
+        this._homes.delete(w);
+        this._place(w, dest);
+    }
+
+    // ---- one workspace -------------------------------------------------------
+
+    /**
+     * The table replaces workspaces: while Pancake is on, GNOME has one
+     * workspace and every window lives on it. The settings it had are kept
+     * (in Pancake's own settings, so a crash can't lose them) and put back
+     * when Pancake is turned off.
+     */
+    _oneWorkspace() {
+        const mutter = new Gio.Settings({schema_id: 'org.gnome.mutter'});
+        const wm = new Gio.Settings({schema_id: 'org.gnome.desktop.wm.preferences'});
+        if (this._settings.get_int('saved-num-workspaces') < 0) {
+            this._settings.set_int('saved-num-workspaces', wm.get_int('num-workspaces'));
+            this._settings.set_int('saved-dynamic-workspaces', mutter.get_boolean('dynamic-workspaces') ? 1 : 0);
+        }
+        const active = global.workspace_manager.get_active_workspace_index();
+        for (const a of global.get_window_actors()) {
+            const w = a.meta_window;
+            if (w && !w.is_on_all_workspaces() && w.get_workspace()?.index() !== 0)
+                w.change_workspace_by_index(0, false);
+        }
+        if (active !== 0)
+            global.workspace_manager.get_workspace_by_index(0)?.activate(global.get_current_time());
+        mutter.set_boolean('dynamic-workspaces', false);
+        wm.set_int('num-workspaces', 1);
+    }
+
+    _workspacesBack() {
+        const n = this._settings.get_int('saved-num-workspaces');
+        if (n < 0)
+            return;
+        const mutter = new Gio.Settings({schema_id: 'org.gnome.mutter'});
+        const wm = new Gio.Settings({schema_id: 'org.gnome.desktop.wm.preferences'});
+        wm.set_int('num-workspaces', n);
+        mutter.set_boolean('dynamic-workspaces', this._settings.get_int('saved-dynamic-workspaces') === 1);
+        this._settings.set_int('saved-num-workspaces', -1);
+        this._settings.set_int('saved-dynamic-workspaces', -1);
     }
 
     /** `w` is in the locked shot: watched, so closing it gives its space back. */
@@ -870,7 +1033,8 @@ export default class PancakeExtension extends Extension {
         const c = {x: frame.x + frame.w / 2, y: frame.y + frame.h / 2};
         const a = this._aim;
         if (!a || a.n !== table.length || Math.hypot(c.x - a.at.x, c.y - a.at.y) >= REAIM * frame.w) {
-            const off = shotNear(frame, table.map(t => t.r), table.map(t => this._minOf(t.w)), INSET, GAP);
+            const off = shotNear(frame, table.map(t => t.r), table.map(t => this._minOf(t.w)), INSET, GAP,
+                this._units(table));
             this._aim = {at: c, n: table.length, target: off && {x: c.x + off.x, y: c.y + off.y}};
         }
         const t = this._aim.target;
@@ -899,7 +1063,7 @@ export default class PancakeExtension extends Extension {
         const table = this._table();
         const frame = this._frameRect();
         const l = releaseLanding(frame, v, rest, vp.from, table.map(t => t.r),
-            table.map(t => this._minOf(t.w)), INSET, GAP);
+            table.map(t => this._minOf(t.w)), INSET, GAP, this._units(table));
         if (l?.stay)
             return;
         if (l?.target) {
@@ -958,7 +1122,7 @@ export default class PancakeExtension extends Extension {
         const current = table.flatMap((t, i) => lock.windows.has(t.w) ? [i] : []);
         const frame = current.length > 0
             ? this._frameFor(current.map(i => table[i])) ?? lock.frame : lock.frame;
-        const next = swipeNext(frame, dir, table.map(t => t.r), current, INSET, GAP);
+        const next = swipeNext(frame, dir, table.map(t => t.r), current, INSET, GAP, this._units(table));
         const onward = [...trail, here].slice(-MAX_TRAIL);
         if (next?.shot && this._lockWindows(next.shot.map(i => table[i].w), onward))
             return;

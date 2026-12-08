@@ -22,5 +22,133 @@
       <default><![CDATA[['<Super>minus']]]></default>
       <summary>Zoom out one stage</summary>
     </key>
+    <key name="frame-go-1" type="as">
+      <default><![CDATA[['<Super><Alt>1']]]></default>
+      <summary>Go to saved frame 1 (made in the nearest empty screen if not saved yet)</summary>
+    </key>
+    <key name="frame-move-1" type="as">
+      <default><![CDATA[['<Super><Alt><Shift>1']]]></default>
+      <summary>Move the focused window to saved frame 1</summary>
+    </key>
+    <key name="frame-save-1" type="as">
+      <default><![CDATA[['<Super><Alt><Control>1']]]></default>
+      <summary>Save the current frame as 1</summary>
+    </key>
+    <key name="frame-go-2" type="as">
+      <default><![CDATA[['<Super><Alt>2']]]></default>
+      <summary>Go to saved frame 2 (made in the nearest empty screen if not saved yet)</summary>
+    </key>
+    <key name="frame-move-2" type="as">
+      <default><![CDATA[['<Super><Alt><Shift>2']]]></default>
+      <summary>Move the focused window to saved frame 2</summary>
+    </key>
+    <key name="frame-save-2" type="as">
+      <default><![CDATA[['<Super><Alt><Control>2']]]></default>
+      <summary>Save the current frame as 2</summary>
+    </key>
+    <key name="frame-go-3" type="as">
+      <default><![CDATA[['<Super><Alt>3']]]></default>
+      <summary>Go to saved frame 3 (made in the nearest empty screen if not saved yet)</summary>
+    </key>
+    <key name="frame-move-3" type="as">
+      <default><![CDATA[['<Super><Alt><Shift>3']]]></default>
+      <summary>Move the focused window to saved frame 3</summary>
+    </key>
+    <key name="frame-save-3" type="as">
+      <default><![CDATA[['<Super><Alt><Control>3']]]></default>
+      <summary>Save the current frame as 3</summary>
+    </key>
+    <key name="frame-go-4" type="as">
+      <default><![CDATA[['<Super><Alt>4']]]></default>
+      <summary>Go to saved frame 4 (made in the nearest empty screen if not saved yet)</summary>
+    </key>
+    <key name="frame-move-4" type="as">
+      <default><![CDATA[['<Super><Alt><Shift>4']]]></default>
+      <summary>Move the focused window to saved frame 4</summary>
+    </key>
+    <key name="frame-save-4" type="as">
+      <default><![CDATA[['<Super><Alt><Control>4']]]></default>
+      <summary>Save the current frame as 4</summary>
+    </key>
+    <key name="frame-go-5" type="as">
+      <default><![CDATA[['<Super><Alt>5']]]></default>
+      <summary>Go to saved frame 5 (made in the nearest empty screen if not saved yet)</summary>
+    </key>
+    <key name="frame-move-5" type="as">
+      <default><![CDATA[['<Super><Alt><Shift>5']]]></default>
+      <summary>Move the focused window to saved frame 5</summary>
+    </key>
+    <key name="frame-save-5" type="as">
+      <default><![CDATA[['<Super><Alt><Control>5']]]></default>
+      <summary>Save the current frame as 5</summary>
+    </key>
+    <key name="frame-go-6" type="as">
+      <default><![CDATA[['<Super><Alt>6']]]></default>
+      <summary>Go to saved frame 6 (made in the nearest empty screen if not saved yet)</summary>
+    </key>
+    <key name="frame-move-6" type="as">
+      <default><![CDATA[['<Super><Alt><Shift>6']]]></default>
+      <summary>Move the focused window to saved frame 6</summary>
+    </key>
+    <key name="frame-save-6" type="as">
+      <default><![CDATA[['<Super><Alt><Control>6']]]></default>
+      <summary>Save the current frame as 6</summary>
+    </key>
+    <key name="frame-go-7" type="as">
+      <default><![CDATA[['<Super><Alt>7']]]></default>
+      <summary>Go to saved frame 7 (made in the nearest empty screen if not saved yet)</summary>
+    </key>
+    <key name="frame-move-7" type="as">
+      <default><![CDATA[['<Super><Alt><Shift>7']]]></default>
+      <summary>Move the focused window to saved frame 7</summary>
+    </key>
+    <key name="frame-save-7" type="as">
+      <default><![CDATA[['<Super><Alt><Control>7']]]></default>
+      <summary>Save the current frame as 7</summary>
+    </key>
+    <key name="frame-go-8" type="as">
+      <default><![CDATA[['<Super><Alt>8']]]></default>
+      <summary>Go to saved frame 8 (made in the nearest empty screen if not saved yet)</summary>
+    </key>
+    <key name="frame-move-8" type="as">
+      <default><![CDATA[['<Super><Alt><Shift>8']]]></default>
+      <summary>Move the focused window to saved frame 8</summary>
+    </key>
+    <key name="frame-save-8" type="as">
+      <default><![CDATA[['<Super><Alt><Control>8']]]></default>
+      <summary>Save the current frame as 8</summary>
+    </key>
+    <key name="frame-go-9" type="as">
+      <default><![CDATA[['<Super><Alt>9']]]></default>
+      <summary>Go to saved frame 9 (made in the nearest empty screen if not saved yet)</summary>
+    </key>
+    <key name="frame-move-9" type="as">
+      <default><![CDATA[['<Super><Alt><Shift>9']]]></default>
+      <summary>Move the focused window to saved frame 9</summary>
+    </key>
+    <key name="frame-save-9" type="as">
+      <default><![CDATA[['<Super><Alt><Control>9']]]></default>
+      <summary>Save the current frame as 9</summary>
+    </key>
+    <key name="frame-go-10" type="as">
+      <default><![CDATA[['<Super><Alt>0']]]></default>
+      <summary>Go to saved frame 10 (made in the nearest empty screen if not saved yet)</summary>
+    </key>
+    <key name="frame-move-10" type="as">
+      <default><![CDATA[['<Super><Alt><Shift>0']]]></default>
+      <summary>Move the focused window to saved frame 10</summary>
+    </key>
+    <key name="frame-save-10" type="as">
+      <default><![CDATA[['<Super><Alt><Control>0']]]></default>
+      <summary>Save the current frame as 10</summary>
+    </key>
+    <key name="saved-num-workspaces" type="i">
+      <default>-1</default>
+      <summary>GNOME's workspace count before Pancake made it one (-1: none saved)</summary>
+    </key>
+    <key name="saved-dynamic-workspaces" type="i">
+      <default>-1</default>
+      <summary>GNOME's dynamic-workspaces before Pancake turned it off (-1: none saved, 0/1)</summary>
+    </key>
   </schema>
 </schemalist>

@@ -357,6 +357,16 @@ Zones are only for a realistic test layout; the magnet ignores them.
   Windows joining a locked shot on GNOME: `_windowOpenedInLock` (split the
   last focused tile, `pancake::split`), `_windowLeftLock` on `unmanaging`
   (re-tile the rest over the frame). `scenario-join.sh`.
+  **Workspaces → saved frames on GNOME** (user, 2026-12-07: Pancake is
+  always on; workspaces are replaced by frames on the single desktop;
+  keep GNOME's Super+N dock shortcuts): one workspace while on
+  (`_oneWorkspace` / `_workspacesBack`, old values in the
+  `saved-*-workspaces` keys), Super+Alt+N `_frameGo`, +Shift
+  `_moveToFrame`, +Ctrl `_frameSave` (0 = 10; Super+Alt+8 collides with
+  GNOME's magnifier toggle). Frames in memory (`_frames`, shifted by
+  re-bases), units for swipes/aim/landing and `_frameFor`.
+  `scenario-frames.sh`; `scenario-session.sh` checks the workspace
+  restore.
   `gnome/test/scenario-session.sh` checks it; GDM greeter compared stock
   vs patched headless (same). Install/undo: `gnome/install-native.sh`,
   `gnome/uninstall-native.sh` (`--user` = extension only; the user part is

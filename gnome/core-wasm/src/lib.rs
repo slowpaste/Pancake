@@ -14,7 +14,7 @@ use pancake_core::pancake::{select_shot, split};
 use pancake_core::tabletop::{HEIGHT_FRACTIONS, WIDTH_FRACTIONS, nearest_preset, snap_move};
 use pancake_core::tile_memory::{TileMemory, is_twin};
 use pancake_core::shot_nav::{
-    SwipeTo, TouchStage, freeform_zoom, map_below, rescale, reverses, settle_stage, swipe_next,
+    SwipeTo, Unit, free_spot, nearest_empty_frame, TouchStage, freeform_zoom, map_below, rescale, reverses, settle_stage, swipe_next,
 };
 use serde_json::{Value, json};
 
@@ -126,13 +126,19 @@ fn stage_name(s: TouchStage) -> &'static str {
 fn framer<'a>(
     rs: &'a [SnapRect],
     mins: &'a [(f64, f64)],
+    units: &'a [Unit],
     inset: f64,
     gap: f64,
 ) -> impl Fn(&SnapRect) -> SnapRect + 'a {
     move |target: &SnapRect| {
-        let set = select_shot(target, rs);
+        let mut set = select_shot(target, rs);
         if set.is_empty() {
             return *target;
+        }
+        // Exactly a saved frame's windows: shot in the saved frame.
+        set.sort_unstable();
+        if let Some((frame, _)) = units.iter().find(|(_, u)| *u == set) {
+            return *frame;
         }
         let picked: Vec<SnapRect> = set.iter().map(|&i| rs[i]).collect();
         let picked_mins: Vec<(f64, f64)> =
@@ -145,6 +151,20 @@ fn framer<'a>(
         })
         .unwrap_or(*target)
     }
+}
+
+/// Saved frames as navigation units: `units: [{frame, set: [indices]}]`.
+fn units(v: &Value) -> R<Vec<Unit>> {
+    let Some(a) = v.get("units").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    a.iter()
+        .map(|u| {
+            let mut set = ids(u, "set").into_iter().map(|i| i as usize).collect::<Vec<_>>();
+            set.sort_unstable();
+            Ok((rect(u.get("frame").ok_or("missing `frame`")?)?, set))
+        })
+        .collect()
 }
 
 fn pair(v: &Value, k: &str) -> R<(f64, f64)> {
@@ -193,7 +213,7 @@ fn call(req: &Value) -> R<Value> {
                 .unwrap_or_default();
             current.sort_unstable();
             let rs = rects(req, "rects")?;
-            match swipe_next(&frame, dir, &rs, num(req, "gap")?, num(req, "inset")?, &current, &[]) {
+            match swipe_next(&frame, dir, &rs, num(req, "gap")?, num(req, "inset")?, &current, &units(req)?) {
                 Some(SwipeTo::Shot(s)) => json!({ "shot": s.set, "frame": out(&s.frame) }),
                 Some(SwipeTo::Empty(f)) => json!({ "empty": out(&f) }),
                 None => Value::Null,
@@ -204,7 +224,8 @@ fn call(req: &Value) -> R<Value> {
             let rs = rects(req, "rects")?;
             let mins = sizes(req, "mins")?;
             let (inset, gap) = (num(req, "inset")?, num(req, "gap")?);
-            let d = shot_near_where(&frame, &rs, gap, inset, &[], framer(&rs, &mins, inset, gap), |_| true);
+            let us = units(req)?;
+            let d = shot_near_where(&frame, &rs, gap, inset, &us, framer(&rs, &mins, &us, inset, gap), |_| true);
             d.map(|d| json!({ "x": d.0, "y": d.1 })).unwrap_or(Value::Null)
         }
         "assist" => {
@@ -224,6 +245,7 @@ fn call(req: &Value) -> R<Value> {
                 Some(Value::Null) | None => None,
                 Some(f) => Some(rect(f)?),
             };
+            let us = units(req)?;
             let l = release_landing(
                 &frame,
                 pair(req, "velocity")?,
@@ -232,8 +254,8 @@ fn call(req: &Value) -> R<Value> {
                 &rs,
                 gap,
                 inset,
-                &[],
-                framer(&rs, &mins, inset, gap),
+                &us,
+                framer(&rs, &mins, &us, inset, gap),
             );
             match l {
                 Landing::Stay => json!({ "stay": true }),
@@ -268,6 +290,20 @@ fn call(req: &Value) -> R<Value> {
                 num(req, "gap")?,
                 num(req, "threshold")?
             ))
+        }
+        "nearest_empty_frame" => {
+            let frame = rect(req.get("frame").ok_or("missing `frame`")?)?;
+            let here = req.get("include_here").and_then(Value::as_bool).unwrap_or(true);
+            nearest_empty_frame(&frame, &rects(req, "rects")?, &rects(req, "taken")?, here)
+                .as_ref()
+                .map(out)
+                .unwrap_or(Value::Null)
+        }
+        "free_spot" => {
+            let inner = rect(req.get("inner").ok_or("missing `inner`")?)?;
+            let size = req.get("size").ok_or("missing `size`")?;
+            let r = free_spot(&inner, (num(size, "w")?, num(size, "h")?), &rects(req, "others")?, num(req, "gap")?);
+            out(&r)
         }
         "split" => {
             let (a, b) = split(rect(req.get("rect").ok_or("missing `rect`")?)?, num(req, "gap")?);

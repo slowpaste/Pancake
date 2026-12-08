@@ -69,8 +69,8 @@ export const leastMotionFrame = (rects, mins, strays, size, inset, gap) =>
  * screen next door), or null. `frame` is the current shot's frame, framed
  * from its windows at home; `current` its windows (indices into `rects`).
  */
-export const swipeNext = (frame, dir, rects, current, inset, gap) =>
-    call('swipe_next', {frame, dir, rects, current, inset, gap});
+export const swipeNext = (frame, dir, rects, current, inset, gap, units = []) =>
+    call('swipe_next', {frame, dir, rects, current, inset, gap, units});
 /** Whether a swipe heading `dir` goes back against one that headed `prev`. */
 export const reverses = (prev, dir) => call('reverses', {prev, dir});
 /** Finger travel (screen px) below which a swipe over a shot is no swipe. */
@@ -80,8 +80,8 @@ export const SWIPE_MIN = 30;
  * The best place near `frame` for the viewfinder (a snug shot, or the empty
  * screen beside one), as the offset {x, y} to it, or null.
  */
-export const shotNear = (frame, rects, mins, inset, gap) =>
-    call('shot_near', {frame, rects, mins, inset, gap});
+export const shotNear = (frame, rects, mins, inset, gap, units = []) =>
+    call('shot_near', {frame, rects, mins, inset, gap, units});
 /** The frame's motion for the user's `input` ({x, y}) with the target `to` (offset or null). */
 export const assist = (input, to, w) => call('assist', {input, to, w});
 /**
@@ -89,8 +89,8 @@ export const assist = (input, to, w) => call('assist', {input, to, w});
  * coast would stop, `from`: where the pan began): `{stay: true}`,
  * `{target, coast}` or null (nothing near: coast freely).
  */
-export const releaseLanding = (frame, velocity, rest, from, rects, mins, inset, gap) =>
-    call('release_landing', {frame, velocity, rest, from, rects, mins, inset, gap});
+export const releaseLanding = (frame, velocity, rest, from, rects, mins, inset, gap, units = []) =>
+    call('release_landing', {frame, velocity, rest, from, rects, mins, inset, gap, units});
 
 /** Whether tiling would leave every window where it is (homes already a tiling). */
 export const isTwin = (homes, tiles) => call('is_twin', {homes, tiles});
@@ -119,6 +119,16 @@ export const nearestPreset = (v, axis, extent, inset, gap, threshold) =>
 
 /** `rect` split in two along its longer side, `gap` apart: [kept, given] (right or bottom). */
 export const split = (rect, gap) => call('split', {rect, gap});
+
+/**
+ * The empty screen nearest `frame` on a grid of screens edge to edge with it
+ * (nothing of `rects` reaching in, not over a `taken` frame; `frame` itself
+ * only with `includeHere`), or null.
+ */
+export const nearestEmptyFrame = (frame, rects, taken, includeHere) =>
+    call('nearest_empty_frame', {frame, rects, taken, include_here: includeHere});
+/** Where a window of `size` goes in `inner`: its largest part clear of `others` (`gap` round them). */
+export const freeSpot = (inner, size, others, gap) => call('free_spot', {inner, size, others, gap});
 
 export function smoothstep(x) {
     const t = Math.min(1, Math.max(0, x));

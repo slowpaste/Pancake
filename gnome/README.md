@@ -42,7 +42,10 @@ time), and tabletop snapping (`snap_move`, `nearest_preset`) when a mutter
 move/resize (`grab-op-end`) or an Overview drag ends, the screen grid kept
 in step with re-bases (`_origin`), and windows joining a locked shot (a
 window opened over it splits the last focused tile with `split`; a closed
-one gives its space back). Not yet: saved frames, rings.
+one gives its space back), and saved frames in place of workspaces
+(`nearest_empty_frame`, `free_spot`; saved frames are units for swipes
+and landing, and a set that is exactly one is shot in its saved frame).
+Not yet: rings, saved frames across sessions, a frame indicator.
 
 ## Pieces
 
@@ -98,7 +101,8 @@ stays); minimum sizes: `test/scenario-minsize.sh`; viewfinder landing:
 `test/scenario-landing.sh` (D-Bus `Fling dx dy ms` is a swipe lifted while
 moving; `Swipe` one whose fingers stopped); tile memory:
 `test/scenario-memory.sh`; snapping: `test/scenario-snap.sh` (calls
-`_snapDown` directly: a real grab op isn't driven headless); joining/leaving a shot: `test/scenario-join.sh`.
+`_snapDown` directly: a real grab op isn't driven headless); joining/leaving a shot: `test/scenario-join.sh`;
+saved frames and one workspace: `test/scenario-frames.sh`.
 
 ## Test without touching the session
 
@@ -150,3 +154,15 @@ three-finger pinch zooms (and pans), three-finger swipe pans, and over a
 tiled shot goes to the next shot that way (the view follows the fingers on
 a leash, then jumps; straight back returns where it came from; nothing that
 way = the empty screen next door).
+
+Workspaces are replaced by saved frames on the one table (user,
+2026-12-07: Pancake is always on). While Pancake is on GNOME has one
+workspace (every window moved onto it, dynamic workspaces off; the old
+settings are kept in Pancake's settings and put back when it is turned
+off). Super+1…9 stay GNOME's dock shortcuts. Saved frames:
+Super+Alt+N go to frame N (a number not saved yet is made in the nearest
+empty screen), Super+Alt+Shift+N move the focused window there (its home
+moves into the frame's free part; the shot it left closes up),
+Super+Alt+Ctrl+N save the current frame as N; 0 = 10. Super+Alt+8 is also
+GNOME's magnifier toggle (`org.gnome.settings-daemon.plugins.media-keys
+magnifier`). Frames live in memory only for now.

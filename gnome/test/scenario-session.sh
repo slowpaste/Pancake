@@ -60,9 +60,15 @@ after=$("$T/pc" Eval 'return JSON.stringify([pancake._stage(), pancake._center, 
 check "unlocked" 'return !Main.sessionMode.isLocked'
 if [ "$before" = "$after" ]; then echo "ok    table kept over lock"; else echo "FAIL  table kept over lock: $before -> $after"; fail=1; fi
 
-# Disable: plain GNOME, every window reachable, camera identity.
+check "one workspace while on" 'return global.workspace_manager.n_workspaces === 1 &&
+  !new imports.gi.Gio.Settings({schema_id: "org.gnome.mutter"}).get_boolean("dynamic-workspaces")'
+# What GNOME had before Pancake, as Pancake kept it.
+saved=$("$T/pc" Eval 'const s = pancake._settings; return s.get_int("saved-num-workspaces") + "/" + (s.get_int("saved-dynamic-workspaces") === 1);' | sed -n "s/^('\(.*\)',)$/\1/p" | tr -d '"')
 "$T/pc" Eval 'global.context.unsafe_mode = true; return 1' >/dev/null
+
+# Disable: plain GNOME, every window reachable, camera identity.
 ext disable
+gcheck "disabled: workspaces back ($saved)" "const ex = imports.gi.Gio; return (new ex.Settings({schema_id: 'org.gnome.desktop.wm.preferences'}).get_int('num-workspaces') + '/' + new ex.Settings({schema_id: 'org.gnome.mutter'}).get_boolean('dynamic-workspaces')) === '$saved'"
 gcheck "disabled: windows back on the monitor" "$OFF return ws.every(on)"
 gcheck "disabled: camera identity" 'return global.window_group.scale_x === 1 && global.window_group.translation_x === 0 && !global.display.get_allow_offscreen_windows?.()'
 # Plain GNOME on the patched mutter keeps a window on the monitor.
@@ -71,7 +77,7 @@ gcheck "disabled: mutter keeps windows on" 'const w = global.get_window_actors()
 
 # Enable again: works, at full size, nothing moved.
 ext enable
-check "enabled again" 'return pancake._stage() === "full" && pancake._timeline !== null'
+check "enabled again" 'return pancake._stage() === "full" && pancake._timeline !== null && global.workspace_manager.n_workspaces === 1'
 "$T/pc" Pinch 0.62 0 0 >/dev/null; sleep 1.5
 check "pinch after re-enable" 'return pancake._stage() === "viewfinder"'
 exit $fail
