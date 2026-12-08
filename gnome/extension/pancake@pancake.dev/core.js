@@ -92,6 +92,31 @@ export const assist = (input, to, w) => call('assist', {input, to, w});
 export const releaseLanding = (frame, velocity, rest, from, rects, mins, inset, gap) =>
     call('release_landing', {frame, velocity, rest, from, rects, mins, inset, gap});
 
+/** Whether tiling would leave every window where it is (homes already a tiling). */
+export const isTwin = (homes, tiles) => call('is_twin', {homes, tiles});
+/**
+ * Remembered tilings (pancake-core's tile_memory), windows by id: remember
+ * how `tiles` ([{id, home, tile}]) were tiled in `area`; recall the tiles for
+ * exactly the windows of `homes` ([{id, r}]) placed in `area`, or null when
+ * none or the homes have moved too far since.
+ */
+export const tmRemember = (area, tiles) => call('tm_remember', {area, tiles});
+export const tmRecall = (homes, area) => call('tm_recall', {homes, area});
+export const tmForget = ids => call('tm_forget', {ids});
+/** Forget sets with any window not in `ids` (closed). */
+export const tmRetain = ids => call('tm_retain', {ids});
+
+/**
+ * How far to move `rect` (being put down) so an edge snaps to a neighbour's
+ * (aligned or `gap` apart) or to a screen cell's (multiples of `screen`,
+ * `inset` in), within `threshold`: {x, y}.
+ */
+export const snapMove = (rect, others, screen, inset, gap, threshold) =>
+    call('snap_move', {rect, others, screen, inset, gap, threshold});
+/** The preset width ('w': ⅓ ½ ⅔ 1) or height ('h': ½ 1) nearest `v`, within `threshold`, or null. */
+export const nearestPreset = (v, axis, extent, inset, gap, threshold) =>
+    call('nearest_preset', {v, axis, extent, inset, gap, threshold});
+
 export function smoothstep(x) {
     const t = Math.min(1, Math.max(0, x));
     return t * t * (3 - 2 * t);

@@ -11,6 +11,8 @@ use pancake_core::aim_assist::{PAN_STRENGTH, assist};
 use pancake_core::framing::{least_motion_frame, tile_in_view};
 use pancake_core::landing::{Landing, release_landing, shot_near_where};
 use pancake_core::pancake::select_shot;
+use pancake_core::tabletop::{HEIGHT_FRACTIONS, WIDTH_FRACTIONS, nearest_preset, snap_move};
+use pancake_core::tile_memory::{TileMemory, is_twin};
 use pancake_core::shot_nav::{
     SwipeTo, TouchStage, freeform_zoom, map_below, rescale, reverses, settle_stage, swipe_next,
 };
@@ -18,6 +20,22 @@ use serde_json::{Value, json};
 
 thread_local! {
     static ANSWER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// Remembered tilings by window set, windows by mutter id (in memory
+    /// only, as on driftwm).
+    static MEMORY: RefCell<TileMemory<u64>> = RefCell::new(TileMemory::default());
+}
+
+fn ids(v: &Value, k: &str) -> Vec<u64> {
+    v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default()
+}
+
+fn id_rects(v: &Value, k: &str, rk: &str) -> R<Vec<(u64, SnapRect)>> {
+    let Some(a) = v.get(k).and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    a.iter()
+        .map(|e| Ok((e.get("id").and_then(Value::as_u64).ok_or("missing `id`")?, rect(e.get(rk).ok_or("missing rect")?)?)))
+        .collect()
 }
 
 #[unsafe(no_mangle)]
@@ -222,6 +240,65 @@ fn call(req: &Value) -> R<Value> {
                 Landing::Free => Value::Null,
                 Landing::Onto { target, coast } => json!({ "target": out(&target), "coast": coast }),
             }
+        }
+        "snap_move" => {
+            let r = rect(req.get("rect").ok_or("missing `rect`")?)?;
+            let screen = req.get("screen").ok_or("missing `screen`")?;
+            let (dx, dy) = snap_move(
+                &r,
+                &rects(req, "others")?,
+                (num(screen, "w")?, num(screen, "h")?),
+                num(req, "inset")?,
+                num(req, "gap")?,
+                num(req, "threshold")?,
+            );
+            json!({ "x": dx, "y": dy })
+        }
+        "nearest_preset" => {
+            let fracs: &[f64] = match req.get("axis").and_then(Value::as_str) {
+                Some("w") => &WIDTH_FRACTIONS,
+                Some("h") => &HEIGHT_FRACTIONS,
+                _ => return Err("`axis` is w or h".into()),
+            };
+            json!(nearest_preset(
+                num(req, "v")?,
+                fracs,
+                num(req, "extent")?,
+                num(req, "inset")?,
+                num(req, "gap")?,
+                num(req, "threshold")?
+            ))
+        }
+        "is_twin" => json!(is_twin(&rects(req, "homes")?, &rects(req, "tiles")?)),
+        "tm_remember" => {
+            let area = rect(req.get("area").ok_or("missing `area`")?)?;
+            let a = req.get("tiles").and_then(Value::as_array).ok_or("missing `tiles`")?;
+            let tiles = a
+                .iter()
+                .map(|e| {
+                    let id = e.get("id").and_then(Value::as_u64).ok_or("missing `id`")?;
+                    Ok((id, rect(e.get("home").ok_or("missing `home`")?)?, rect(e.get("tile").ok_or("missing `tile`")?)?))
+                })
+                .collect::<R<Vec<_>>>()?;
+            MEMORY.with(|m| m.borrow_mut().remember(area, tiles));
+            Value::Null
+        }
+        "tm_forget" => {
+            MEMORY.with(|m| m.borrow_mut().forget(&ids(req, "ids")));
+            Value::Null
+        }
+        "tm_recall" => {
+            let area = rect(req.get("area").ok_or("missing `area`")?)?;
+            let homes = id_rects(req, "homes", "r")?;
+            match MEMORY.with(|m| m.borrow_mut().recall(&homes, area)) {
+                Some(t) => Value::Array(t.iter().map(out).collect()),
+                None => Value::Null,
+            }
+        }
+        "tm_retain" => {
+            let alive = ids(req, "ids");
+            MEMORY.with(|m| m.borrow_mut().retain(|w| alive.contains(w)));
+            Value::Null
         }
         "reverses" => {
             let (a, b) = (req.get("prev").ok_or("missing `prev`")?, req.get("dir").ok_or("missing `dir`")?);

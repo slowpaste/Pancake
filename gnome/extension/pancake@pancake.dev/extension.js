@@ -26,7 +26,8 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {Stage, mapBelow, freeformZoom, rescale, settleStage, smoothstep, selectShot, tileInView,
-    leastMotionFrame, swipeNext, reverses, SWIPE_MIN, shotNear, assist, releaseLanding} from './core.js';
+    leastMotionFrame, swipeNext, reverses, SWIPE_MIN, shotNear, assist, releaseLanding, isTwin,
+    tmRemember, tmRecall, tmForget, tmRetain, snapMove, nearestPreset} from './core.js';
 
 /** Tiles' gap and the inset from the frame's edge, as driftwm's defaults. */
 const GAP = 8;
@@ -98,6 +99,10 @@ export default class PancakeExtension extends Extension {
         this._interactMin = this._settings.get_double('interact-min');
         const wa = this._workArea();
         this._center = {x: wa.x + wa.w / 2, y: wa.y + wa.h / 2};
+        // Where the table's screen grid starts, in real coordinates: re-basing
+        // moves every window, and the grid with them (see `_snapDown`).
+        this._origin = {x: wa.x, y: wa.y};
+        this._waCorner = {x: wa.x, y: wa.y};
         this._zoom = 1;
         this._target = null; // {center, zoom, anchor?}
         this._frameUp = false;
@@ -121,6 +126,7 @@ export default class PancakeExtension extends Extension {
 
         global.stage.connectObject('captured-event', (_a, e) => this._onCaptured(e), this);
         global.display.connectObject('window-created', (_d, w) => this._windowCreated(w), this);
+        global.display.connectObject('grab-op-end', (_d, w, op) => this._grabOpEnded(w, op), this);
         Main.layoutManager.connectObject('monitors-changed', () => this._workAreaChanged(), this);
         global.display.connectObject('workareas-changed', () => this._workAreaChanged(), this);
 
@@ -256,6 +262,11 @@ export default class PancakeExtension extends Extension {
      * stays the identity, so real positions keep equal screen positions.
      */
     _workAreaChanged() {
+        // The grid keeps to the work area's corner (the top bar may arrive
+        // after enable, or change height).
+        const wa = this._workArea();
+        this._origin = {x: this._origin.x + wa.x - this._waCorner.x, y: this._origin.y + wa.y - this._waCorner.y};
+        this._waCorner = {x: wa.x, y: wa.y};
         if (this._zoom >= 0.999 && !this._target && !this._pinch && !this._frameUp)
             this._center = this._screenCenter();
         this._apply();
@@ -322,6 +333,7 @@ export default class PancakeExtension extends Extension {
                 h.y += dy;
             }
             const shift = r => ({...r, x: r.x + dx, y: r.y + dy});
+            this._origin = shift(this._origin);
             if (this._lock) {
                 this._lock.center = shift(this._lock.center);
                 this._lock.frame = shift(this._lock.frame);
@@ -500,7 +512,15 @@ export default class PancakeExtension extends Extension {
         frame = {...frame, x: frame.x + dx, y: frame.y + dy};
         this._shiftTrail(trail, dx, dy);
         shot = pick();
-        const tiles = tileInView(shot.map(s => s.r), shot.map(s => this._minOf(s.w)), frame, INSET, GAP);
+        let tiles = tileInView(shot.map(s => s.r), shot.map(s => this._minOf(s.w)), frame, INSET, GAP);
+        // Homes already laid out as their tiling: one arrangement, nothing to
+        // remember apart. Otherwise the set's last tiling comes back, as long
+        // as its homes are still about where they were then.
+        const twin = isTwin(shot.map(s => s.r), tiles);
+        if (twin)
+            tmForget(shot.map(s => s.w.get_id()));
+        else
+            tiles = tmRecall(shot.map(s => ({id: s.w.get_id(), r: s.r})), frame) ?? tiles;
         shot.forEach(({w, r}, i) => {
             if (!this._homes.has(w))
                 this._homes.set(w, {...r});
@@ -511,7 +531,7 @@ export default class PancakeExtension extends Extension {
             w.raise();
         });
         const center = {x: frame.x + frame.w / 2, y: frame.y + frame.h / 2};
-        this._lock = {windows: new Set(shot.map(s => s.w)), center, frame, trail};
+        this._lock = {windows: new Set(shot.map(s => s.w)), center, frame, trail, twin};
         shot[shot.length - 1].w.activate(global.get_current_time());
         this._flyTo(center, 1);
         return true;
@@ -524,7 +544,7 @@ export default class PancakeExtension extends Extension {
         frame = {...frame, x: frame.x + dx, y: frame.y + dy};
         this._shiftTrail(trail, dx, dy);
         const center = {x: frame.x + frame.w / 2, y: frame.y + frame.h / 2};
-        this._lock = {windows: new Set(), center, frame, trail};
+        this._lock = {windows: new Set(), center, frame, trail, twin: true};
         this._flyTo(center, 1);
     }
 
@@ -541,16 +561,32 @@ export default class PancakeExtension extends Extension {
         return {x: cx - wa.w / 2, y: cy - wa.h / 2, w: wa.w, h: wa.h};
     }
 
+    /**
+     * Let go of the locked shot. A twin's homes become its tiles as they are
+     * now (resized, swapped), so the table keeps showing the tiling; any
+     * other shot's windows go home and its tiling is remembered for the next
+     * time exactly this set is tiled (pancake-core's tile_memory).
+     */
     _releaseLock() {
-        if (!this._lock)
+        const lock = this._lock;
+        if (!lock)
             return;
-        for (const w of this._lock.windows) {
-            const h = this._homes.get(w);
-            if (h)
-                this._place(w, h);
-            this._homes.delete(w);
-        }
         this._lock = null;
+        const open = new Set(this._windows());
+        const tiled = [...lock.windows].filter(w => open.has(w));
+        if (!lock.twin) {
+            tmRetain(this._windows().map(w => w.get_id()));
+            tmRemember(lock.frame, tiled.filter(w => this._homes.has(w)).map(w => ({
+                id: w.get_id(), home: this._homes.get(w), tile: this._rectOf(w),
+            })));
+        }
+        for (const w of tiled) {
+            const h = this._homes.get(w);
+            if (h && !lock.twin)
+                this._place(w, h);
+        }
+        for (const w of lock.windows)
+            this._homes.delete(w);
     }
 
     _windowCreated(w) {
@@ -866,6 +902,62 @@ export default class PancakeExtension extends Extension {
         return true;
     }
 
+    /** A move or resize of a window by mutter (its title bar, edges, Super+drag) ended. */
+    _grabOpEnded(w, op) {
+        if (!w || w.get_window_type() !== Meta.WindowType.NORMAL || !this._windows().includes(w))
+            return;
+        // A window grab op: the base with flag and direction bits (0xff00).
+        if ((op & ~0xff00) !== Meta.GrabOp.MOVING)
+            return;
+        this._snapDown(w, op & 0xF000);
+    }
+
+    /**
+     * Gentle snapping as `w` is put down on the table (pancake-core's
+     * tabletop): moved, an edge within reach snaps to a neighbour's edge
+     * (aligned, or a gap apart) or to a screen cell's; resized (`dirs`: the
+     * edges dragged), the size snaps to ⅓ ½ ⅔ 1 of a screen across or ½ 1
+     * down, the tiler's own splits, so snapped windows tile snugly. Never
+     * inside a locked shot (its tiles are the tiler's).
+     */
+    _snapDown(w, dirs = 0) {
+        if (this._lock?.windows.has(w))
+            return;
+        const wa = this._workArea();
+        const r = this._rectOf(w);
+        const threshold = Math.max(12 / this._zoom, 0.02 * wa.w);
+        const D = {W: 0x1000, E: 0x2000, S: 0x4000, N: 0x8000};
+        if (dirs) {
+            const n = {...r};
+            if (dirs & (D.W | D.E)) {
+                const p = nearestPreset(r.w, 'w', wa.w, INSET, GAP, threshold);
+                if (p !== null) {
+                    n.w = p;
+                    if (dirs & D.W)
+                        n.x = r.x + r.w - p;
+                }
+            }
+            if (dirs & (D.N | D.S)) {
+                const p = nearestPreset(r.h, 'h', wa.h, INSET, GAP, threshold);
+                if (p !== null) {
+                    n.h = p;
+                    if (dirs & D.N)
+                        n.y = r.y + r.h - p;
+                }
+            }
+            if (n.x !== r.x || n.y !== r.y || n.w !== r.w || n.h !== r.h)
+                this._place(w, n);
+            return;
+        }
+        // In grid coordinates, so screen cells stay put across re-bases.
+        const o = this._origin;
+        const g = q => ({...q, x: q.x - o.x, y: q.y - o.y});
+        const others = this._table().filter(t => t.w !== w).map(t => g(t.r));
+        const d = snapMove(g(r), others, {w: wa.w, h: wa.h}, INSET, GAP, threshold);
+        if (d.x !== 0 || d.y !== 0)
+            this._place(w, {...r, x: r.x + d.x, y: r.y + d.y});
+    }
+
     /** Overview: windows take no input; a drag moves one, a click frames it. */
     _overviewInput(event) {
         if (this._stage() !== 'overview' || Main.overview.visible || Main.modalCount > 0)
@@ -901,6 +993,8 @@ export default class PancakeExtension extends Extension {
         if (type === T.BUTTON_RELEASE) {
             const pr = this._press;
             this._press = null;
+            if (pr.dragging)
+                this._snapDown(pr.w);
             if (!pr.dragging) {
                 const r = this._rectOf(pr.w);
                 this._frameUp = true;

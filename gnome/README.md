@@ -35,8 +35,13 @@ in tiling and framing, and the viewfinder's aim assist (`assist` toward
 `landing::shot_near_where`, pans 1.75× the fingers) with
 `landing::release_landing` on release (fingers stopped = stays put; a
 fling lands on the shot it heads for; a pan that left a shot never falls
-back on it; driftwm uses the same functions). Not yet: saved frames, tile
-memory, tabletop snapping, rings.
+back on it; driftwm uses the same functions), remembered tilings and twins
+(`tile_memory` held in the wasm module by window id: a twin's moved tiles
+become its homes on letting go; any other set's tiling comes back next
+time), and tabletop snapping (`snap_move`, `nearest_preset`) when a mutter
+move/resize (`grab-op-end`) or an Overview drag ends, the screen grid kept
+in step with re-bases (`_origin`). Not yet: saved frames, rings, windows
+joining a locked shot.
 
 ## Pieces
 
@@ -90,7 +95,9 @@ monitors, aim assist and shot snapping. Shot-to-shot swipes:
 `test/scenario-swipe.sh` (next shot, back, empty screen below, short swipe
 stays); minimum sizes: `test/scenario-minsize.sh`; viewfinder landing:
 `test/scenario-landing.sh` (D-Bus `Fling dx dy ms` is a swipe lifted while
-moving; `Swipe` one whose fingers stopped).
+moving; `Swipe` one whose fingers stopped); tile memory:
+`test/scenario-memory.sh`; snapping: `test/scenario-snap.sh` (calls
+`_snapDown` directly: a real grab op isn't driven headless).
 
 ## Test without touching the session
 
