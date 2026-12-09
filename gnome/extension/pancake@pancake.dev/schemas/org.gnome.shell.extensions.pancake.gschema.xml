@@ -6,9 +6,35 @@
       <range min="20" max="95"/>
       <summary>Viewfinder zoom (percent)</summary>
     </key>
+    <key name="viewfinder-pan" type="d">
+      <default>1.75</default>
+      <range min="0.25" max="5.0"/>
+      <summary>Three-finger pan speed in the viewfinder (× the finger travel)</summary>
+    </key>
     <key name="interact-min" type="d">
       <default>0.3</default>
+      <range min="0.05" max="0.6"/>
       <summary>Zoom below which windows take no input (the Overview)</summary>
+    </key>
+    <key name="pancake-everything" type="as">
+      <default><![CDATA[['<Super><Alt>a']]]></default>
+      <summary>Show everything / zoom into the nearest shot (driftwm's mod tap); again at once = back</summary>
+    </key>
+    <key name="backdrop-chosen" type="b">
+      <default>false</default>
+      <summary>Pancake's backdrop was made the wallpaper once (at the first start); later choices are the Appearance settings'</summary>
+    </key>
+    <key name="drag-snapping" type="s">
+      <choices>
+        <choice value="resist"/>
+        <choice value="magnet"/>
+      </choices>
+      <default>'resist'</default>
+      <summary>How window edges snap while dragged: resist (GNOME's edge resistance) or magnet (driftwm's)</summary>
+    </key>
+    <key name="super-tap" type="b">
+      <default>false</default>
+      <summary>Super tapped alone does Pancake's show everything instead of GNOME's Activities</summary>
     </key>
     <key name="pancake-toggle" type="as">
       <default><![CDATA[['<Super>z']]]></default>
@@ -142,6 +168,90 @@
       <default><![CDATA[['<Super><Alt><Control>0']]]></default>
       <summary>Save the current frame as 10</summary>
     </key>
+    <key name="tile-focus-left" type="as">
+      <default><![CDATA[['<Super>Left', '<Super>h']]]></default>
+      <summary>Tiled shot: focus the tile left (Sway's focus left)</summary>
+    </key>
+    <key name="tile-swap-left" type="as">
+      <default><![CDATA[['<Super><Shift>Left', '<Super><Shift>h']]]></default>
+      <summary>Tiled shot: swap with the tile left (Sway's move left)</summary>
+    </key>
+    <key name="tile-focus-down" type="as">
+      <default><![CDATA[['<Super>Down', '<Super>j']]]></default>
+      <summary>Tiled shot: focus the tile down (Sway's focus down)</summary>
+    </key>
+    <key name="tile-swap-down" type="as">
+      <default><![CDATA[['<Super><Shift>Down', '<Super><Shift>j']]]></default>
+      <summary>Tiled shot: swap with the tile down (Sway's move down)</summary>
+    </key>
+    <key name="tile-focus-up" type="as">
+      <default><![CDATA[['<Super>Up', '<Super>k']]]></default>
+      <summary>Tiled shot: focus the tile up (Sway's focus up)</summary>
+    </key>
+    <key name="tile-swap-up" type="as">
+      <default><![CDATA[['<Super><Shift>Up', '<Super><Shift>k']]]></default>
+      <summary>Tiled shot: swap with the tile up (Sway's move up)</summary>
+    </key>
+    <key name="tile-focus-right" type="as">
+      <default><![CDATA[['<Super>Right', '<Super>l']]]></default>
+      <summary>Tiled shot: focus the tile right (Sway's focus right)</summary>
+    </key>
+    <key name="tile-swap-right" type="as">
+      <default><![CDATA[['<Super><Shift>Right', '<Super><Shift>l']]]></default>
+      <summary>Tiled shot: swap with the tile right (Sway's move right)</summary>
+    </key>
+    <key name="tile-grow-width" type="as">
+      <default><![CDATA[['<Super><Control>Right']]]></default>
+      <summary>Tiled shot: grow the tile's width</summary>
+    </key>
+    <key name="tile-shrink-width" type="as">
+      <default><![CDATA[['<Super><Control>Left']]]></default>
+      <summary>Tiled shot: shrink the tile's width</summary>
+    </key>
+    <key name="tile-grow-height" type="as">
+      <default><![CDATA[['<Super><Control>Down']]]></default>
+      <summary>Tiled shot: grow the tile's height</summary>
+    </key>
+    <key name="tile-shrink-height" type="as">
+      <default><![CDATA[['<Super><Control>Up']]]></default>
+      <summary>Tiled shot: shrink the tile's height</summary>
+    </key>
+    <key name="tile-split-horizontal" type="as">
+      <default><![CDATA[['<Super>b']]]></default>
+      <summary>Tiled shot: the next window opens beside the tile (Sway's splith)</summary>
+    </key>
+    <key name="tile-split-vertical" type="as">
+      <default><![CDATA[['<Super>v']]]></default>
+      <summary>Tiled shot: the next window opens below the tile (Sway's splitv)</summary>
+    </key>
+    <key name="tile-split-toggle" type="as">
+      <default><![CDATA[['<Super>e']]]></default>
+      <summary>Tiled shot: turn the split holding the tile (Sway's layout toggle split)</summary>
+    </key>
+    <key name="tile-float" type="as">
+      <default><![CDATA[['<Super><Shift>space']]]></default>
+      <summary>Tiled shot: float the tile out, or tile a floating window in</summary>
+    </key>
+    <key name="tile-focus-toggle" type="as">
+      <default><![CDATA[['<Super>space']]]></default>
+      <summary>Tiled shot: focus between the tiles and windows floating over them</summary>
+    </key>
+    <key name="tile-resize-mode" type="as">
+      <default><![CDATA[['<Super>r']]]></default>
+      <summary>Tiled shot: resize mode (bare h/j/k/l or arrows resize, Return/Escape leaves)</summary>
+    </key>
+    <key name="tile-fullscreen" type="as">
+      <default><![CDATA[['<Super>f']]]></default>
+      <summary>Make the focused window fullscreen, or back</summary>
+    </key>
+    <key name="frame-save-new" type="as">
+      <default><![CDATA[['<Super><Alt><Shift>equal']]]></default>
+      <summary>Save the current frame under the lowest free number</summary>
+    </key>
+    <key name="frame-forget" type="as">
+      <default><![CDATA[['<Super><Alt><Shift>minus']]]></default>
+      <summary>Forget the current frame's number</summary>
+    </key>
     <key name="saved-num-workspaces" type="i">
       <default>-1</default>
       <summary>GNOME's workspace count before Pancake made it one (-1: none saved)</summary>
@@ -149,6 +259,15 @@
     <key name="saved-dynamic-workspaces" type="i">
       <default>-1</default>
       <summary>GNOME's dynamic-workspaces before Pancake turned it off (-1: none saved, 0/1)</summary>
+    </key>
+    <key name="saved-frames" type="s">
+      <default>''</default>
+      <summary>Saved frames</summary>
+      <description>JSON: frame number to its centre, in screens from the table's grid origin.</description>
+    </key>
+    <key name="saved-tiling-keys" type="s">
+      <default>''</default>
+      <summary>GNOME shortcuts Pancake replaces (JSON, schema/key → old value) before it turned them off ('': none saved)</summary>
     </key>
   </schema>
 </schemalist>

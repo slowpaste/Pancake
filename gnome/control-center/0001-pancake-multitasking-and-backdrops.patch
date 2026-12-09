@@ -1,0 +1,157 @@
+diff -ru a/panels/background/bg-wallpapers-source.c b/panels/background/bg-wallpapers-source.c
+--- a/panels/background/bg-wallpapers-source.c	2026-12-08 15:33:26.767235494 -0500
++++ b/panels/background/bg-wallpapers-source.c	2026-12-08 15:45:56.604585453 -0500
+@@ -26,6 +26,7 @@
+ 
+ #include <cairo-gobject.h>
+ #include <gio/gio.h>
++#include <string.h>
+ 
+ struct _BgWallpapersSource {
+     BgSource parent_instance;
+@@ -56,6 +57,38 @@
+     return strcmp (cc_background_item_get_name (item_a), cc_background_item_get_name (item_b));
+ }
+ 
++/* Pancake (the GNOME Shell extension) draws its own backdrops, endless
++ * shaders that move with the table, listed here by their stills: while it
++ * is on, they replace the stock wallpapers (pictures added by the user stay
++ * in their own list). */
++static gboolean
++pancake_enabled (void)
++{
++    GSettingsSchemaSource *source = g_settings_schema_source_get_default ();
++    g_autoptr(GSettingsSchema) schema = NULL;
++    g_autoptr(GSettings) shell = NULL;
++    g_auto(GStrv) enabled = NULL;
++
++    if (source == NULL)
++        return FALSE;
++    schema = g_settings_schema_source_lookup (source, "org.gnome.shell", TRUE);
++    if (schema == NULL)
++        return FALSE;
++    shell = g_settings_new ("org.gnome.shell");
++    if (g_settings_get_boolean (shell, "disable-user-extensions"))
++        return FALSE;
++    enabled = g_settings_get_strv (shell, "enabled-extensions");
++    return g_strv_contains ((const gchar * const *) enabled, "pancake@pancake.dev");
++}
++
++static gboolean
++is_pancake_backdrop (CcBackgroundItem *item)
++{
++    const char *uri = cc_background_item_get_uri (item);
++
++    return uri != NULL && strstr (uri, "/backgrounds/pancake/") != NULL;
++}
++
+ static void
+ load_wallpapers (gchar *key, CcBackgroundItem *item, BgWallpapersSource *source)
+ {
+@@ -67,6 +100,9 @@
+     if (deleted)
+         return;
+ 
++    if (pancake_enabled () && !is_pancake_backdrop (item))
++        return;
++
+     g_list_store_insert_sorted (store, item, sort_func, NULL);
+ }
+ 
+diff -ru a/panels/multitasking/cc-multitasking-panel.blp b/panels/multitasking/cc-multitasking-panel.blp
+--- a/panels/multitasking/cc-multitasking-panel.blp	2026-12-08 15:33:26.770141851 -0500
++++ b/panels/multitasking/cc-multitasking-panel.blp	2026-12-08 15:33:26.801174017 -0500
+@@ -46,7 +46,7 @@
+         }
+       }
+ 
+-      Adw.PreferencesGroup {
++      Adw.PreferencesGroup workspaces_group {
+         title: _("Workspaces");
+ 
+         Adw.ActionRow {
+@@ -113,7 +113,7 @@
+         }
+       }
+ 
+-      Adw.PreferencesGroup {
++      Adw.PreferencesGroup app_switching_group {
+         title: _("App Switching");
+         sensitive: bind workspaces_display_group.sensitive;
+ 
+diff -ru a/panels/multitasking/cc-multitasking-panel.c b/panels/multitasking/cc-multitasking-panel.c
+--- a/panels/multitasking/cc-multitasking-panel.c	2026-12-08 15:33:26.770152458 -0500
++++ b/panels/multitasking/cc-multitasking-panel.c	2026-12-08 15:45:56.599502633 -0500
+@@ -23,6 +23,8 @@
+ #include "cc-illustrated-row.h"
+ #include "cc-multitasking-resources.h"
+ 
++#include <glib/gi18n.h>
++
+ struct _CcMultitaskingPanel {
+     CcPanel parent_instance;
+ 
+@@ -44,12 +46,36 @@
+     AdwSwitchRow *save_restore_row;
+     AdwPreferencesGroup *system_group;
+     AdwPreferencesGroup *workspaces_display_group;
++    AdwPreferencesGroup *workspaces_group;
++    AdwPreferencesGroup *app_switching_group;
+     GtkCheckButton *workspaces_primary_display_radio;
+     GtkCheckButton *workspaces_span_displays_radio;
+ };
+ 
+ CC_PANEL_REGISTER (CcMultitaskingPanel, cc_multitasking_panel)
+ 
++/* Pancake (the GNOME Shell extension) replaces workspaces with saved frames
++ * on one table, and the hot corner opens its frame map. */
++static gboolean
++pancake_enabled (void)
++{
++    GSettingsSchemaSource *source = g_settings_schema_source_get_default ();
++    g_autoptr(GSettingsSchema) schema = NULL;
++    g_autoptr(GSettings) shell = NULL;
++    g_auto(GStrv) enabled = NULL;
++
++    if (source == NULL)
++        return FALSE;
++    schema = g_settings_schema_source_lookup (source, "org.gnome.shell", TRUE);
++    if (schema == NULL)
++        return FALSE;
++    shell = g_settings_new ("org.gnome.shell");
++    if (g_settings_get_boolean (shell, "disable-user-extensions"))
++        return FALSE;
++    enabled = g_settings_get_strv (shell, "enabled-extensions");
++    return g_strv_contains ((const gchar * const *) enabled, "pancake@pancake.dev");
++}
++
+ static void
+ fixed_workspaces_changed_cb (CcMultitaskingPanel *self)
+ {
+@@ -136,6 +162,8 @@
+     gtk_widget_class_bind_template_child (widget_class, CcMultitaskingPanel, save_restore_row);
+     gtk_widget_class_bind_template_child (widget_class, CcMultitaskingPanel, system_group);
+     gtk_widget_class_bind_template_child (widget_class, CcMultitaskingPanel, workspaces_display_group);
++    gtk_widget_class_bind_template_child (widget_class, CcMultitaskingPanel, workspaces_group);
++    gtk_widget_class_bind_template_child (widget_class, CcMultitaskingPanel, app_switching_group);
+     gtk_widget_class_bind_template_child (widget_class, CcMultitaskingPanel, workspaces_primary_display_radio);
+     gtk_widget_class_bind_template_child (widget_class, CcMultitaskingPanel, workspaces_span_displays_radio);
+ 
+@@ -191,6 +219,17 @@
+     g_settings_bind (self->session_settings, "save-restore", self->save_restore_row, "active", G_SETTINGS_BIND_DEFAULT);
+     check_session_supports_save_restore (self);
+ 
++    if (pancake_enabled ()) {
++        /* Pancake snaps windows on its table itself; mutter's edge
++         * tiling is off there whatever this switch says. */
++        gtk_widget_set_visible (GTK_WIDGET (self->active_screen_edges_row), FALSE);
++        gtk_widget_set_visible (GTK_WIDGET (self->workspaces_group), FALSE);
++        gtk_widget_set_visible (GTK_WIDGET (self->workspaces_display_group), FALSE);
++        gtk_widget_set_visible (GTK_WIDGET (self->app_switching_group), FALSE);
++        cc_content_row_set_subtitle (CC_CONTENT_ROW (self->hot_corner_row),
++                                     _("Touch the top-left corner to open the map of the table and its frames"));
++    }
++
+     if (gtk_widget_get_default_direction () == GTK_TEXT_DIR_RTL) {
+         cc_illustrated_row_set_resource (self->hot_corner_row,
+                                          "/org/gnome/control-center/multitasking/assets/hot-corner-rtl.svg");

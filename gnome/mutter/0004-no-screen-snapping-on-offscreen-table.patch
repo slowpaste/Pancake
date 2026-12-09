@@ -1,0 +1,51 @@
+From: Pancake
+Subject: [PATCH] window-drag: no screen-edge snapping while windows live off-screen
+
+With meta_display_set_allow_offscreen_windows() on, a shell keeps windows
+on a table larger than the monitors and does its own snapping. mutter's
+own (edge resistance against monitor, work area and window edges while
+dragging, and edge tiling: drag to a side or the top) then works against
+it: monitor edges are just a place somewhere on the table, and a tiled or
+maximized window is pinned to a monitor the shell may have panned away
+from. Skip both while the switch is on.
+---
+--- a/src/compositor/edge-resistance.c
++++ b/src/compositor/edge-resistance.c
+@@ -1109,6 +1109,12 @@
+ 
+   window = meta_window_drag_get_window (window_drag);
+ 
++  /* A shell keeping windows on a table larger than the monitors snaps
++   * them its own way: monitor and work area edges are just somewhere on
++   * that table (see meta_display_set_allow_offscreen_windows()). */
++  if (window->display->allow_offscreen_windows)
++    return;
++
+   meta_window_get_frame_rect (window, &old_outer);
+ 
+   proposed_outer = old_outer;
+@@ -1192,6 +1198,12 @@
+ 
+   window = meta_window_drag_get_window (window_drag);
+ 
++  /* A shell keeping windows on a table larger than the monitors snaps
++   * them its own way: monitor and work area edges are just somewhere on
++   * that table (see meta_display_set_allow_offscreen_windows()). */
++  if (window->display->allow_offscreen_windows)
++    return;
++
+   meta_window_get_frame_rect (window, &old_outer);
+   proposed_outer_width  = *new_width;
+   proposed_outer_height = *new_height;
+--- a/src/compositor/meta-window-drag.c
++++ b/src/compositor/meta-window-drag.c
+@@ -1308,7 +1308,8 @@
+   MetaLogicalMonitor *logical_monitor;
+   MtkRectangle work_area;
+ 
+-  if (drag_group_is_transformed (window_drag))
++  if (drag_group_is_transformed (window_drag) ||
++      window->display->allow_offscreen_windows)
+     {
+       window_drag->preview_tile_mode = META_TILE_NONE;
+       return;

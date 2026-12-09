@@ -53,7 +53,7 @@ start)
   gsettings set org.gnome.shell enabled-extensions "['pancake@pancake.dev']"
   gsettings set org.gnome.shell disable-user-extensions false
   gsettings set org.gnome.shell welcome-dialog-last-shown-version '999'
-  gsettings set org.gnome.desktop.interface enable-hot-corners false
+  gsettings set org.gnome.desktop.interface enable-hot-corners true  # Pancake's corner (the frame map)
   shell="gnome-shell --headless --no-x11 --virtual-monitor 1920x1080 --wayland-display pancake-test"
   if [ -n "${2:-}" ]; then
     # The patched mutter replaces the installed one for this shell only: a

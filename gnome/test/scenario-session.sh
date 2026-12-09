@@ -55,9 +55,11 @@ check "windows off the monitor" "$OFF return ws.length === 2 && ws.every(w => !o
 before=$("$T/pc" Eval 'return JSON.stringify([pancake._stage(), pancake._center, global.get_window_actors().map(a => a.meta_window.get_frame_rect().x)])')
 "$T/pc" Eval 'Main.screenShield.lock(false); return 1' >/dev/null; sleep 2
 check "locked, extension kept" 'return Main.sessionMode.isLocked && pancake._timeline !== null'
+check "frames hidden while locked" 'return !pancake._indicator.container.visible'
 "$T/pc" Eval 'Main.screenShield.deactivate(false); return 1' >/dev/null; sleep 2
 after=$("$T/pc" Eval 'return JSON.stringify([pancake._stage(), pancake._center, global.get_window_actors().map(a => a.meta_window.get_frame_rect().x)])')
 check "unlocked" 'return !Main.sessionMode.isLocked'
+check "frames back after unlock" 'return pancake._indicator.container.visible'
 if [ "$before" = "$after" ]; then echo "ok    table kept over lock"; else echo "FAIL  table kept over lock: $before -> $after"; fail=1; fi
 
 check "one workspace while on" 'return global.workspace_manager.n_workspaces === 1 &&

@@ -1,6 +1,7 @@
 #!/bin/sh
-# Install Pancake on this machine's GNOME: the patched mutter (system-wide,
-# needs sudo) and the extension (for you, linked to this checkout).
+# Install Pancake on this machine's GNOME: the patched mutter and, if built,
+# the patched gnome-control-center (system-wide, needs sudo), and the
+# extension (for you, linked to this checkout).
 #   gnome/install-native.sh          everything
 #   gnome/install-native.sh --user   only the extension part (no sudo)
 # Undo: gnome/uninstall-native.sh
@@ -16,11 +17,21 @@ UUID=pancake@pancake.dev
 if [ "${1:-}" != --user ]; then
   set -- "$HERE"/mutter/rpms/mutter-[0-9]*.x86_64.rpm "$HERE"/mutter/rpms/mutter-common-*.noarch.rpm
   for f in "$@"; do [ -f "$f" ] || { echo "missing $f: run gnome/mutter/build-rpm.sh" >&2; exit 1; }; done
-  sudo dnf install -y "$@"
-  if ! grep -q '^excludepkgs=.*mutter' /etc/dnf/dnf.conf; then
-    sudo sed -i '/^\[main\]/a excludepkgs=mutter,mutter-common' /etc/dnf/dnf.conf
-  fi
-  rpm -q mutter mutter-common
+  # Settings → Multitasking / Appearance for Pancake (control-center/build-rpm.sh).
+  exclude=mutter,mutter-common
+  for f in "$HERE"/control-center/rpms/gnome-control-center-[0-9]*.x86_64.rpm \
+      "$HERE"/control-center/rpms/gnome-control-center-filesystem-*.noarch.rpm; do
+    if [ -f "$f" ]; then set -- "$@" "$f"; exclude=$exclude,gnome-control-center,gnome-control-center-filesystem; fi
+  done
+  # Pancake's own excludes (below) would hide these files from dnf too.
+  sudo dnf install -y --setopt=disable_excludes='*' "$@"
+  sudo sed -i '/^excludepkgs=.*mutter/d' /etc/dnf/dnf.conf
+  sudo sed -i "/^\[main\]/a excludepkgs=$(echo "$exclude" | tr ',' '\n' | sort -u | paste -sd, -)" /etc/dnf/dnf.conf
+  for f in "$@"; do
+    want=$(rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}' "$f" 2>/dev/null)
+    if rpm -q "$want" >/dev/null 2>&1; then echo "installed $want"
+    else echo "NOT installed: $want (have $(rpm -q "${want%%-[0-9]*}"))" >&2; exit 1; fi
+  done
 fi
 
 # The extension: wasm core built, linked, enabled for the next GNOME login.

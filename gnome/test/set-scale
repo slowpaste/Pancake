@@ -1,0 +1,7 @@
+#!/bin/sh
+# Set the headless test monitor's scale (temporary config): gnome/test/set-scale 1.5
+. /tmp/pancake-gnome-test/env
+D="-d org.gnome.Mutter.DisplayConfig -o /org/gnome/Mutter/DisplayConfig"
+serial=$(gdbus call --session $D -m org.gnome.Mutter.DisplayConfig.GetCurrentState | sed -n 's/^(uint32 \([0-9]*\),.*/\1/p')
+exec gdbus call --session $D -m org.gnome.Mutter.DisplayConfig.ApplyMonitorsConfig \
+  "$serial" 1 "[(0, 0, $1, 0, true, [('Meta-0', '1920x1080@60.000', @a{sv} {})])]" "@a{sv} {}"

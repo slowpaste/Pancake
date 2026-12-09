@@ -1,0 +1,183 @@
+From: Pancake
+Subject: [PATCH] window-drag: take the pointer in the window group's coordinates
+
+A camera transform on the window group (the Pancake shell extension zooms
+the desktop out this way) draws windows away from their real positions,
+but window drags applied pointer motion in stage pixels to real geometry:
+zoomed out, the window moved by the pointer's travel times the zoom, not
+with the pointer. Map pointer positions into the window group's
+coordinates for the whole drag (and keyboard warps back out of them), and
+skip screen-edge tiling while the group is transformed. Without a
+transform nothing changes.
+---
+--- a/src/compositor/meta-window-drag.c
++++ b/src/compositor/meta-window-drag.c
+@@ -442,6 +442,83 @@
+   return window;
+ }
+ 
++/* A zoomed window group (a camera transform on it, as the Pancake shell
++ * extension sets) draws windows away from their real positions. Window
++ * geometry stays in the group's coordinates, so a drag takes the pointer
++ * there too: the window then follows the pointer as drawn, at any zoom.
++ * Without a transform both are the same. */
++static ClutterActor *
++drag_window_group (MetaWindowDrag *window_drag)
++{
++  MetaDisplay *display = meta_window_get_display (window_drag->window);
++
++  return meta_compositor_get_window_group (meta_display_get_compositor (display));
++}
++
++static gboolean
++drag_group_is_transformed (MetaWindowDrag *window_drag)
++{
++  ClutterActor *group = drag_window_group (window_drag);
++  double sx, sy;
++  float tx, ty;
++
++  if (!group)
++    return FALSE;
++  clutter_actor_get_scale (group, &sx, &sy);
++  clutter_actor_get_translation (group, &tx, &ty, NULL);
++  return sx != 1.0 || sy != 1.0 || tx != 0.0f || ty != 0.0f;
++}
++
++static void
++drag_stage_to_group (MetaWindowDrag *window_drag,
++                     float           sx,
++                     float           sy,
++                     float          *gx,
++                     float          *gy)
++{
++  ClutterActor *group = drag_window_group (window_drag);
++  graphene_point3d_t o = GRAPHENE_POINT3D_INIT (0, 0, 0), u = GRAPHENE_POINT3D_INIT (1000, 1000, 0);
++  graphene_point3d_t so, su;
++  float kx, ky;
++
++  *gx = sx;
++  *gy = sy;
++  if (!group || !drag_group_is_transformed (window_drag))
++    return;
++
++  /* The camera is a scale and a translation: invert it from where two
++   * group points land on the stage (clutter_actor_transform_stage_point
++   * goes by the allocation, and the window group has none). */
++  clutter_actor_apply_transform_to_point (group, &o, &so);
++  clutter_actor_apply_transform_to_point (group, &u, &su);
++  kx = (su.x - so.x) / 1000.0f;
++  ky = (su.y - so.y) / 1000.0f;
++  if (kx == 0.0f || ky == 0.0f)
++    return;
++  *gx = (sx - so.x) / kx;
++  *gy = (sy - so.y) / ky;
++}
++
++static void
++drag_group_to_stage (MetaWindowDrag *window_drag,
++                     float           gx,
++                     float           gy,
++                     float          *sx,
++                     float          *sy)
++{
++  ClutterActor *group = drag_window_group (window_drag);
++  graphene_point3d_t in = GRAPHENE_POINT3D_INIT (gx, gy, 0), out;
++
++  *sx = gx;
++  *sy = gy;
++  if (group && drag_group_is_transformed (window_drag))
++    {
++      clutter_actor_apply_transform_to_point (group, &in, &out);
++      *sx = out.x;
++      *sy = out.y;
++    }
++}
++
+ /* Warp pointer to location appropriate for keyboard grab,
+  * return root coordinates where pointer ended up.
+  */
+@@ -485,9 +562,20 @@
+   *x += rect.x;
+   *y += rect.y;
+ 
+-  /* Avoid weird bouncing at the screen edge; see bug 154706 */
+-  *x = CLAMP (*x, 0, display_rect.width - 1);
+-  *y = CLAMP (*y, 0, display_rect.height - 1);
++  /* Avoid weird bouncing at the screen edge; see bug 154706. The window
++   * is where the (maybe zoomed) window group draws it. */
++  {
++    float sx, sy, gx, gy;
++
++    drag_group_to_stage (window_drag, *x, *y, &sx, &sy);
++    sx = CLAMP (sx, 0, display_rect.width - 1);
++    sy = CLAMP (sy, 0, display_rect.height - 1);
++    seat = clutter_backend_get_default_seat (clutter_backend);
++    clutter_seat_warp_pointer (seat, (int) sx, (int) sy);
++    drag_stage_to_group (window_drag, sx, sy, &gx, &gy);
++    *x = (int) gx;
++    *y = (int) gy;
++  }
+ 
+   meta_topic (META_DEBUG_WINDOW_OPS,
+               "Warping pointer to %d,%d with window at %d,%d",
+@@ -502,9 +590,6 @@
+   window_drag->latest_motion_x = *x;
+   window_drag->latest_motion_y = *y;
+ 
+-  seat = clutter_backend_get_default_seat (clutter_backend);
+-  clutter_seat_warp_pointer (seat, *x, *y);
+-
+   return TRUE;
+ }
+ 
+@@ -1223,6 +1308,12 @@
+   MetaLogicalMonitor *logical_monitor;
+   MtkRectangle work_area;
+ 
++  if (drag_group_is_transformed (window_drag))
++    {
++      window_drag->preview_tile_mode = META_TILE_NONE;
++      return;
++    }
++
+   /* For side-by-side tiling we are interested in the inside vertical
+    * edges of the work area of the monitor where the pointer is located,
+    * and in the outside top edge for maximized tiling.
+@@ -1805,6 +1896,7 @@
+     return;
+ 
+   clutter_event_get_coords (event, &x, &y);
++  drag_stage_to_group (window_drag, x, y, &x, &y);
+   modifiers = clutter_event_get_state (event);
+   check_threshold_reached (window_drag, (int) x, (int) y);
+ 
+@@ -1911,6 +2003,7 @@
+     case CLUTTER_MOTION:
+       modifier_state = clutter_event_get_state (event);
+       clutter_event_get_coords (event, &x, &y);
++      drag_stage_to_group (window_drag, x, y, &x, &y);
+       flags = META_EDGE_RESISTANCE_DEFAULT;
+ 
+       if (modifier_state & CLUTTER_SHIFT_MASK)
+@@ -1997,8 +2090,11 @@
+     }
+   else if (window_drag->pos_hint_set)
+     {
+-      root_x = (int) window_drag->pos_hint.x;
+-      root_y = (int) window_drag->pos_hint.y;
++      float gx, gy;
++
++      drag_stage_to_group (window_drag, window_drag->pos_hint.x, window_drag->pos_hint.y, &gx, &gy);
++      root_x = (int) gx;
++      root_y = (int) gy;
+     }
+   else
+     {
+@@ -2007,6 +2103,7 @@
+       graphene_point_t pos;
+ 
+       clutter_seat_query_state (seat, sprite, &pos, NULL);
++      drag_stage_to_group (window_drag, pos.x, pos.y, &pos.x, &pos.y);
+       root_x = (int) pos.x;
+       root_y = (int) pos.y;
+     }

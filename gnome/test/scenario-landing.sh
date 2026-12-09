@@ -31,8 +31,16 @@ check() { got=$(at); case "$got" in $2) echo "$1: ok ($got)";; *) echo "$1: FAIL
 check "viewfinder on the halves" "viewfinder 0"
 "$T/pc" Swipe -120 0 >/dev/null; sleep 1.5
 check "placed by hand: stays off any shot" "viewfinder [1-9]*"
-"$T/pc" Fling -120 0 60 >/dev/null; sleep 2
+"$T/pc" Fling -100 0 70 >/dev/null; sleep 2
 check "fling right: lands on the next shot" "viewfinder 100"
-"$T/pc" Fling 120 0 60 >/dev/null; sleep 2
+"$T/pc" Fling 100 0 70 >/dev/null; sleep 2
 check "fling back: lands on the halves" "viewfinder 0"
+# Freeform: a fling coasts on after the fingers lift (driftwm's momentum) and stops.
+"$T/pc" Eval 'pancake._releaseLock(); pancake._frameUp = false; pancake._flyTo({...pancake._center}, 0.42); return 1' >/dev/null; sleep 1.5
+"$T/pc" Eval 'globalThis.v0 = {...pancake._center}; return 1' >/dev/null
+"$T/pc" Fling -300 0 100 >/dev/null
+"$T/pc" Eval 'globalThis.v1 = {...pancake._center}; return 1' >/dev/null; sleep 3
+coast=$("$T/pc" Eval 'const c = pancake._center, lifted = (v1.x - v0.x), after = (c.x - v1.x);
+  return lifted > 0 && after > lifted * 0.5 && !pancake._coast && pancake._stage() === "freeform"')
+case "$coast" in *true*) echo "Freeform fling coasts on and stops: ok";; *) echo "Freeform fling coasts on and stops: FAILED $coast"; fail=1;; esac
 exit $fail

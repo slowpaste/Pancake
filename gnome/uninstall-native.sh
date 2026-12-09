@@ -3,8 +3,8 @@
 #   gnome/uninstall-native.sh          everything
 #   gnome/uninstall-native.sh --user   only the extension (no sudo)
 # From a text console (Ctrl+Alt+F3) if the graphical login ever fails:
-#   sudo sed -i '/^excludepkgs=mutter,mutter-common$/d' /etc/dnf/dnf.conf
-#   sudo dnf distro-sync -y mutter mutter-common
+#   sudo sed -i '/^excludepkgs=.*mutter/d' /etc/dnf/dnf.conf
+#   sudo dnf distro-sync -y mutter mutter-common gnome-control-center gnome-control-center-filesystem
 set -eu
 UUID=pancake@pancake.dev
 gnome-extensions disable $UUID 2>/dev/null || python3 - "$UUID" <<'PY'
@@ -16,7 +16,7 @@ subprocess.run(["gsettings", "set", "org.gnome.shell", "enabled-extensions", str
 PY
 rm -f ~/.local/share/gnome-shell/extensions/$UUID
 if [ "${1:-}" != --user ]; then
-  sudo sed -i '/^excludepkgs=mutter,mutter-common$/d' /etc/dnf/dnf.conf
-  sudo dnf distro-sync -y mutter mutter-common
-  rpm -q mutter mutter-common
+  sudo sed -i '/^excludepkgs=.*mutter/d' /etc/dnf/dnf.conf
+  sudo dnf distro-sync -y mutter mutter-common gnome-control-center gnome-control-center-filesystem
+  rpm -q mutter mutter-common gnome-control-center
 fi

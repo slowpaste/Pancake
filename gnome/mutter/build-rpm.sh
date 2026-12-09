@@ -11,7 +11,7 @@ if ! podman image exists localhost/pancake-mutter-build; then
     podman build -t pancake-mutter-build -f - "$HERE"
 fi
 mkdir -p "$HERE/rpms"
-exec podman run --rm --security-opt label=disable -v "$HERE":/pancake localhost/pancake-mutter-build sh -euc '
+exec podman run --rm --security-opt label=disable -e STAMP="$(date +%Y%m%d%H%M)" -v "$HERE":/pancake localhost/pancake-mutter-build sh -euc '
   cd /root
   dnf -y -q builddep mutter >/dev/null
   dnf download -q --source mutter
@@ -25,9 +25,10 @@ exec podman run --rm --security-opt label=disable -v "$HERE":/pancake localhost/
     sed -i "0,/^Source0:/s//Patch$n: $(basename "$p")\n&/" SPECS/mutter.spec
     n=$((n + 1))
   done
-  sed -i "s/^Release:\( *\)%autorelease\$/Release:\1%autorelease -e pancake/" SPECS/mutter.spec
+  sed -i "s/^Release:\( *\)%autorelease\$/Release:\1%autorelease -e pancake.$STAMP/" SPECS/mutter.spec
   grep -n "^Patch9\|^Release" SPECS/mutter.spec
   rpmbuild -bb --nocheck SPECS/mutter.spec > /pancake/rpms/build.log 2>&1 || { tail -40 /pancake/rpms/build.log; exit 1; }
+  rm -f /pancake/rpms/*.rpm
   cp RPMS/*/*.rpm /pancake/rpms/
   ls /pancake/rpms
 '

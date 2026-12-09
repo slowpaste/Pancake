@@ -290,6 +290,12 @@ Zones are only for a realistic test layout; the magnet ignores them.
 - Undo / freeze-layout modifier when a prediction is wrong.
 
 ## Compositor base (decided 2026-12-05): driftwm fork
+- **Goal for the GNOME base (user, 2026-12-08):** the GNOME version
+  behaves like the driftwm version; only the plumbing differs. Where GNOME
+  already provides something (top bar, dock, quick settings, launcher, lock
+  screen, notifications), use GNOME's and don't port driftwm's. driftwm
+  imitated GNOME from the start, so on GNOME the real thing replaces the
+  imitation, and parity work is only Pancake's own behaviour.
 - **Two bases (user, 2026-12-07):** the X1 Nano moves to plain Fedora
   Workstation with full GNOME (Pancake as a Shell extension + a small mutter
   patch letting windows sit off-screen, shipped from COPR as
@@ -345,14 +351,23 @@ Zones are only for a realistic test layout; the magnet ignores them.
   Stay / Onto{target, coast} / Free; FLING_MIN, SETTLE_REACH, STOPPED,
   LEAVE_AFTER, ON_SHOT live there), used by driftwm's aim.rs and
   touch_stages and by the extension (`_viewfinderPan` with `assist`,
-  `_viewfinderRelease`; GNOME has no coast physics: a free coast flies to
-  v × 0.3 s). Client min sizes on GNOME: `_minOf`. Scenarios
+  `_viewfinderRelease`; coasting is driftwm's momentum ported as is,
+  `momentum.js`: speed-dependent drift 0.5, stop < 15 u/s, a fling onto a
+  target re-aimed with `velocityToRest`; Freeform/Overview pans coast too,
+  `_panRelease`). Client min sizes on GNOME: `_minOf`. Scenarios
   `scenario-minsize.sh`, `scenario-landing.sh`.
   Tile memory + twins on GNOME: the wasm module keeps a
   `TileMemory<u64>` (mutter window ids; `tm_*` ops), `_lockWindows` checks
   `is_twin` / recalls, `_releaseLock` keeps a twin's tiles as homes or
   remembers the tiling. Tabletop snapping: `_snapDown` on `grab-op-end`
-  and Overview drops; grid origin `_origin` follows re-bases and the work
+  and Overview drops, now live (user, 2026-12-09: "snap before I let go
+  so I know more easily where it will end up"): mutter patch 0005 emits
+  `drag-snap` per drag step, `livesnap.js` answers with `snap_drag_to`.
+  Default style `resist` (user, same day: "the same style of edge
+  resistance as Gnome but applied to where the windows edges are"):
+  mutter's edge-resistance rule (stop on reaching, pass 16 screen px past,
+  32 for cells, free moving away, no pull) on Pancake's stops; setting
+  `drag-snapping` = `magnet` gives driftwm's update_axis hold/break; `_snapDown` only without 0005 / for cluster drops; grid origin `_origin` follows re-bases and the work
   area's corner. Scenarios `scenario-memory.sh`, `scenario-snap.sh`.
   Windows joining a locked shot on GNOME: `_windowOpenedInLock` (split the
   last focused tile, `pancake::split`), `_windowLeftLock` on `unmanaging`
@@ -362,15 +377,103 @@ Zones are only for a realistic test layout; the magnet ignores them.
   keep GNOME's Super+N dock shortcuts): one workspace while on
   (`_oneWorkspace` / `_workspacesBack`, old values in the
   `saved-*-workspaces` keys), Super+Alt+N `_frameGo`, +Shift
-  `_moveToFrame`, +Ctrl `_frameSave` (0 = 10; Super+Alt+8 collides with
-  GNOME's magnifier toggle). Frames in memory (`_frames`, shifted by
+  `_moveToFrame`, +Ctrl `_frameSave`, kept across logins in
+  `saved-frames` relative to `_origin` (0 = 10; GNOME's magnifier toggle
+  moves from Super+Alt+8 to Super+Alt+M while Pancake runs). Frames (`_frames`, shifted by
   re-bases), units for swipes/aim/landing and `_frameFor`.
   `scenario-frames.sh`; `scenario-session.sh` checks the workspace
   restore.
+  Rings + frames in the top bar on GNOME (2026-12-08): `rings.js` is
+  driftwm's `ring_outlines` geometry in JS (no inside-corner fillets or
+  shade yet), drawn by Cairo in the overlay, ringing `_shotIn(_frameRect())`
+  while the viewfinder is up. `frames-indicator.js` (PanelMenu.Button after
+  Activities, hidden while locked): saved numbers + "+", lit = `_currentNumber`
+  (only when tiled/full). `scenario-rings.sh`, `scenario-indicator.sh`.
+  Parity work (2026-12-08, all headless-tested, `gnome/test/all.sh` runs
+  the 30 scenarios; README "Parity with driftwm's Pancake" lists them):
+  activation → shot, mouse viewfinder + preview, pinch landing, window
+  rules, solo, Sway tile ops + tile border drags, Overview resize and
+  Shift-selection, frame zones, carry, ring fillets, stage + live minimap
+  (`Clutter.Clone`s) in the top bar, prefs.js, display-scale rescale
+  (snapshot at `monitors-changing`: mutter moves windows before
+  `monitors-changed`). Moved into pancake-core for it: `steering.rs`,
+  `pinch.rs`, `landing::{shot_of_window, aimed_frame, snapped_frame}`,
+  `tabletop::grip_edges`, `selection::flush_cluster`,
+  `pancake::{RESIZE_STEP, MIN_TILE}`. GNOME tile keys are Sway's on plain
+  Super (user, 2026-12-09; frame numbers stay Super+Alt+N); GNOME's keys
+  there move to Super+Alt (`GNOME_KEYS_REPLACED` `{from, to}`; lock =
+  Super+Alt+L, minimize Super+Alt+H, Super+V dropped). Show everything (mod tap) is
+  Super+Alt+A; setting `super-tap` (off by default, a switch in prefs)
+  gives it the Super tap by blocking GNOME's `overlay-key` handlers.
+  Gestures: `scenario-gestures.sh` feeds event-shaped objects through
+  `_onCaptured` (real touchpad events can't be built: private
+  constructors). Open: a native touchpad try.
   `gnome/test/scenario-session.sh` checks it; GDM greeter compared stock
   vs patched headless (same). Install/undo: `gnome/install-native.sh`,
   `gnome/uninstall-native.sh` (`--user` = extension only; the user part is
   done: linked + in enabled-extensions).
+  **GNOME fitted to the table** (user, 2026-12-08: "feels like it was
+  supposed to be natively like that"): Activities button hidden, with its workspace-dots pill (Pancake's
+  stage button first; kept hidden when the panel re-shows items on
+  lock/unlock); GNOME's hot corners dropped, the top-left corner
+  opens the frame map, switched by GNOME's `enable-hot-corners`; GNOME's
+  own `Dash` as the dock, shown from the viewfinder outwards
+  (`desktop.js` `Dock`); GNOME's overview without workspaces (window group
+  stays shown, workspacesDisplay/thumbnails hidden, `#overviewGroup`
+  background off, background-mode blur shade; click on empty = back; no
+  overview at login; `desktop.js` `Overview`); endless shader backdrops in
+  table coordinates (`backdrop.js`, Pastel/Drift/Dot Grid/Contours, light +
+  dark crossfade), chosen in Settings → Appearance through their stills
+  (`backdrops/*.jpg`, `render-backdrops.sh`; one GObject subclass per
+  shader since Clutter caches the static snippet per class); windows glide
+  on tiling/untiling (`morph.js`: actor transformed each frame from its
+  real rect to the eased one, as resizes land on client commit); patched
+  gnome-control-center (`gnome/control-center/`, only while Pancake is
+  enabled): Multitasking without workspace groups, Appearance lists only
+  Pancake's backdrops (+ user pictures). `scenario-desktop.sh`.
+  **Zoomed drags** (user, 2026-12-08: "my mouse moves further than the
+  windows do"): mutter's own move/resize applied stage-pixel motion to real
+  geometry; mutter patch 0003 takes the pointer in the window group's
+  coordinates during a drag (inverts the camera from two transformed
+  points: `clutter_actor_transform_stage_point` fails, the group has no
+  allocation) and skips edge tiling while zoomed. Needs the rebuilt mutter
+  installed. `scenario-zoomdrag.sh`; `MUTTER_ROOT=… test/all.sh`.
+  **No GNOME screen snapping** (user, 2026-12-08: "incompatible with
+  pancake"): mutter patch 0004 skips edge resistance and edge tiling while
+  off-screen windows are on; patched Settings hides Active Screen Edges.
+  The extension unbinds GNOME's shortcuts it replaces
+  (`GNOME_KEYS_REPLACED`, old values in `saved-tiling-keys`): half tiling
+  Super+Left/Right, and switch/move-to-workspace-left/right +
+  shift-overview-up/down, which sit on Pancake's Super+Alt(+Shift)+arrow
+  tile keys (user, 2026-12-08: "the tiled shortcuts don't seem to work";
+  GNOME won the clash in the live session, Pancake headless). An entry
+  can move a key instead (`{from, to}`): the magnifier toggle goes to
+  Super+Alt+M, so Super+Alt+8 is frame 8.
+  Rings follow windows (user, 2026-12-08: "trouble keeping up"): drawn at
+  `Morph.shown(w)` (where the window appears, not the rect sent), laid out
+  again once per frame (`_queueRings`, a BEFORE_REDRAW later) on
+  `position-changed` / `size-changed` and each Morph tick.
+  Packages: each build's release is `pancake.<timestamp>` and the
+  installer passes `--setopt=disable_excludes='*'` (its own dnf.conf
+  excludepkgs hid the rebuilt mutter, so the 0003 fix was never
+  installed) and checks the installed NEVRAs.
+  **Parity pass** (user, 2026-12-08: "fully fledged sway-style tiling",
+  "fully fledged freeform & viewfinder"): Sway resize mode on GNOME
+  (Super+R, bare hjkl/arrows via `grab_accelerator`, Return/Esc,
+  "Resize" pill in the top bar), fullscreen Super+F, frame-save-new /
+  frame-forget (Super+Alt+Shift+=/-), middle-click a number = save here;
+  grabbing the table (left drag / two-finger scroll on empty table pans, as
+  driftwm's on-canvas pan-viewport; `_tableDrag*`, `_fingerScroll`).
+  `scenario-keys.sh` presses real keys; `scenario-tabledrag.sh`.
+  **Focused Mic on GNOME, overhauled** (same day; the mic stays its own
+  extension, `~/Projects/mic-array/extension/focused-mic@local`, not
+  Pancake): the bar's SoundField ported to GJS (`soundfield.js`, keep in
+  step with `bar/pancake-bar` `SoundField`): laptop in perspective, one
+  hyperbola line per sound, DirectionMap glow eased per frame while the
+  menu is open, click a line = Select, elsewhere = SetDirection, drag aims
+  (snaps to 0 within 7°). Tested by mic-array's `checks/shell_test.sh`
+  (real engine in a private bus; clicks, drag, glow). Installed by copying
+  the extension dir (install.sh also restarts the engine).
   **First native try froze input** (2026-12-07): the gesture's stage grab
   was on a non-reactive actor; under a grab Clutter starts events at the
   grabbed actor (`clutter_sprite_propagate_event`: topmost = grab actor,
@@ -440,7 +543,13 @@ Zones are only for a realistic test layout; the magnet ignores them.
     `pancake::resize_toward_clamped` stops at the 120 px minimum) instead
     of resizing freely: that cleared the fill and `reconcile_locked_tiles`
     floated the window out (user, 2026-12-07: "they break off from their
-    tiling"). Dragging a tile by its title bar still floats it out.
+    tiling"). Dragging a tile by its title bar (SSD, CSD move request,
+    move binding) doesn't move it (user, 2026-12-09: "I should not be able
+    to move around a window in tiled mode", tiled mode = a real tiling
+    WM): `TileMoveGrab` (`start_tile_move`) keeps it in its tile, the tile
+    under the pointer is outlined (`tile_swap_preview`), and a drop there
+    swaps the two. Touch and gesture moves of a tile don't start.
+    mod+shift+space floats a tile out. GNOME: `_tileMove`, same rules.
     mod+space `tile-focus-toggle`,
     mod+shift+space float, mod+f fullscreen, mod+shift+q close, mod+d
     launcher (mod+a too), mod+shift+c reload, mod+shift+e the bar's power

@@ -43,4 +43,11 @@ check "  its home is in frame 2" "$pre const f = pancake._frameAround(pancake._f
 check "going to frame 2 tiles it in" "$locked" "tiled:Calculator"
 check "  in the saved frame exactly" 'const c = pancake._lock.center, f = pancake._frames.get(2);
   return Math.abs(c.x - f.x) < 1 && Math.abs(c.y - f.y) < 1;' "true"
+# Saved frames survive a restart of the extension (as across a login), on the same place of the table.
+"$T/pc" Eval 'pancake._releaseLock(); globalThis.fr = JSON.stringify([...pancake._frames].map(([n, c]) => [n, Math.round(c.x - pancake._origin.x), Math.round(c.y - pancake._origin.y)]));
+  return 1' >/dev/null
+gnome-extensions disable pancake@pancake.dev; sleep 1
+gnome-extensions enable pancake@pancake.dev; sleep 2
+check "saved frames come back after a restart" 'const now = JSON.stringify([...pancake._frames].map(([n, c]) => [n, Math.round(c.x - pancake._origin.x), Math.round(c.y - pancake._origin.y)]));
+  return now === fr && pancake._frames.size >= 2;' "true"
 exit $fail

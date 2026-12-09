@@ -8,10 +8,17 @@ use std::cell::RefCell;
 
 use pancake_core::SnapRect;
 use pancake_core::aim_assist::{PAN_STRENGTH, assist};
+use pancake_core::frame_zones::{ZONES, target_at};
+use pancake_core::selection::{band, bounds, flush_cluster, in_band};
 use pancake_core::framing::{least_motion_frame, tile_in_view};
-use pancake_core::landing::{Landing, release_landing, shot_near_where};
-use pancake_core::pancake::{select_shot, split};
-use pancake_core::tabletop::{HEIGHT_FRACTIONS, WIDTH_FRACTIONS, nearest_preset, snap_move};
+use pancake_core::landing::{Landing, aimed_frame, release_landing, shot_near_where, shot_of_window, snapped_frame};
+use pancake_core::pinch::{anchor_weight, converge_share};
+use pancake_core::pancake::{
+    MIN_TILE, Orientation, RESIZE_STEP, Side, insert_beside, neighbor, resize_by, resize_toward,
+    resize_toward_clamped, select_shot, split, toggle_split,
+};
+use pancake_core::steering::{desk as steer_desk, steer, steer_raw};
+use pancake_core::tabletop::{HEIGHT_FRACTIONS, WIDTH_FRACTIONS, grip_edges, nearest_preset, snap_move, step_preset};
 use pancake_core::tile_memory::{TileMemory, is_twin};
 use pancake_core::shot_nav::{
     SwipeTo, Unit, free_spot, nearest_empty_frame, TouchStage, freeform_zoom, map_below, rescale, reverses, settle_stage, swipe_next,
@@ -167,6 +174,12 @@ fn units(v: &Value) -> R<Vec<Unit>> {
         .collect()
 }
 
+/// `{w, h}` under `k`.
+fn size(v: &Value, k: &str) -> R<(f64, f64)> {
+    let p = v.get(k).ok_or_else(|| format!("missing `{k}`"))?;
+    Ok((num(p, "w")?, num(p, "h")?))
+}
+
 fn pair(v: &Value, k: &str) -> R<(f64, f64)> {
     let p = v.get(k).ok_or_else(|| format!("missing `{k}`"))?;
     Ok((num(p, "x")?, num(p, "y")?))
@@ -227,6 +240,132 @@ fn call(req: &Value) -> R<Value> {
             let us = units(req)?;
             let d = shot_near_where(&frame, &rs, gap, inset, &us, framer(&rs, &mins, &us, inset, gap), |_| true);
             d.map(|d| json!({ "x": d.0, "y": d.1 })).unwrap_or(Value::Null)
+        }
+        "shot_of_window" => {
+            let rs = rects(req, "rects")?;
+            let mins = sizes(req, "mins")?;
+            let (inset, gap) = (num(req, "inset")?, num(req, "gap")?);
+            let us = units(req)?;
+            let index = num(req, "index")? as usize;
+            let centred = rect(req.get("centred").ok_or("missing `centred`")?)?;
+            let near = |f: &SnapRect| shot_near_where(f, &rs, gap, inset, &us, framer(&rs, &mins, &us, inset, gap), |_| true);
+            json!(shot_of_window(index, &rs, &us, centred, near))
+        }
+        "steer_desk" => {
+            let frame = rect(req.get("frame").ok_or("missing `frame`")?)?;
+            out(&steer_desk(&frame, &rects(req, "rects")?))
+        }
+        "steer" => {
+            // One mouse motion steering the viewfinder's frame: `to` is the
+            // offset to the aim target (null: none, or carrying with `carry`).
+            let desk = rect(req.get("desk").ok_or("missing `desk`")?)?;
+            let frame = size(req, "frame")?;
+            let raw = steer_raw(pair(req, "screen")?, size(req, "screen_size")?, &desk, frame);
+            let last = match req.get("last_raw") {
+                Some(Value::Null) | None => None,
+                Some(_) => Some(pair(req, "last_raw")?),
+            };
+            let to = match req.get("to") {
+                Some(Value::Null) | None => None,
+                Some(_) => Some(pair(req, "to")?),
+            };
+            let carrying = req.get("carry").and_then(Value::as_bool).unwrap_or(false);
+            let help = move |input: (f64, f64)| (assist(input, to, frame.0, PAN_STRENGTH), to.map(|t| t.0.hypot(t.1)));
+            let tl = steer(raw, last, pair(req, "top_left")?, &desk, frame,
+                if carrying { None } else { Some(&help) });
+            json!({ "top_left": { "x": tl.0, "y": tl.1 }, "raw": { "x": raw.0, "y": raw.1 } })
+        }
+        "aimed_frame" | "snapped_frame" => {
+            let frame = rect(req.get("frame").ok_or("missing `frame`")?)?;
+            let rs = rects(req, "rects")?;
+            let mins = sizes(req, "mins")?;
+            let (inset, gap) = (num(req, "inset")?, num(req, "gap")?);
+            let us = units(req)?;
+            let near = shot_near_where(&frame, &rs, gap, inset, &us, framer(&rs, &mins, &us, inset, gap), |_| true);
+            out(&if op == "aimed_frame" { aimed_frame(&frame, near) } else { snapped_frame(&frame, near) })
+        }
+        "anchor_weight" => json!(anchor_weight(num(req, "zoom")?, num(req, "from")?, num(req, "vf")?)),
+        "converge_share" => json!(converge_share(num(req, "zoom")?, num(req, "new_zoom")?, num(req, "weight")?)),
+        // A locked shot's tiles (Sway's operations): `tiles` the rects,
+        // `focused` the index, `side` left|right|up|down, `o` h|v.
+        "tile_op" => {
+            let mut tiles = rects(req, "tiles")?;
+            let focused = num(req, "focused")? as usize;
+            let gap = num(req, "gap")?;
+            let side = || -> R<Side> {
+                Ok(match req.get("side").and_then(Value::as_str).ok_or("missing `side`")? {
+                    "left" => Side::Left,
+                    "right" => Side::Right,
+                    "up" => Side::Up,
+                    _ => Side::Down,
+                })
+            };
+            let o = || match req.get("o").and_then(Value::as_str) {
+                Some("v") => Orientation::Vertical,
+                _ => Orientation::Horizontal,
+            };
+            let grow = req.get("grow").and_then(Value::as_bool).unwrap_or(true);
+            let step = if grow { RESIZE_STEP } else { -RESIZE_STEP };
+            let amount = req.get("amount").and_then(Value::as_f64).or(Some(step));
+            let list = |t: &[SnapRect]| Value::Array(t.iter().map(out).collect());
+            match req.get("what").and_then(Value::as_str).ok_or("missing `what`")? {
+                "neighbor" => json!(neighbor(&tiles, focused, side()?)),
+                "resize_toward" => {
+                    let ok = resize_toward(&mut tiles, focused, side()?, amount.unwrap_or(RESIZE_STEP), gap, MIN_TILE);
+                    if ok { list(&tiles) } else { Value::Null }
+                }
+                "resize_toward_clamped" => {
+                    let ok = resize_toward_clamped(&mut tiles, focused, side()?, amount.unwrap_or(0.0), gap, MIN_TILE);
+                    if ok { list(&tiles) } else { Value::Null }
+                }
+                "resize_by" => {
+                    let ok = resize_by(&mut tiles, focused, o(), amount.unwrap_or(RESIZE_STEP), gap, MIN_TILE);
+                    if ok { list(&tiles) } else { Value::Null }
+                }
+                "toggle_split" => toggle_split(&tiles, focused, gap).map_or(Value::Null, |t| list(&t)),
+                "insert_beside" => {
+                    let group: Vec<usize> = ids(req, "group").into_iter().map(|i| i as usize).collect();
+                    list(&insert_beside(&tiles, &group, focused, o(), gap))
+                }
+                w => return Err(format!("unknown tile_op `{w}`")),
+            }
+        }
+        "step_preset" => {
+            let sz = size(req, "size")?;
+            let screen = size(req, "screen")?;
+            let bigger = req.get("bigger").and_then(Value::as_bool).unwrap_or(true);
+            step_preset(sz, screen, num(req, "inset")?, num(req, "gap")?, bigger)
+                .map_or(Value::Null, |(w, h)| json!({ "w": w, "h": h }))
+        }
+        // Frame snapping: the frame's marks (every zone's, for drawing), and
+        // the target a dragged window's pointer at `point` is on, if any.
+        "frame_marks" => {
+            let frame = rect(req.get("frame").ok_or("missing `frame`")?)?;
+            Value::Array(ZONES.iter().map(|z| {
+                let (x, y) = z.mark(&frame);
+                json!({ "zone": format!("{z:?}"), "x": x, "y": y })
+            }).collect())
+        }
+        "frame_target" => {
+            let frame = rect(req.get("frame").ok_or("missing `frame`")?)?;
+            let (inset, gap) = (num(req, "inset")?, num(req, "gap")?);
+            match target_at(pair(req, "point")?, &frame) {
+                None => Value::Null,
+                Some(t) => {
+                    let (x, y) = t.zone.mark(&frame);
+                    json!({ "zone": format!("{:?}", t.zone), "outside": t.outside,
+                        "mark": { "x": x, "y": y }, "rect": out(&t.rect(&frame, inset, gap)) })
+                }
+            }
+        }
+        // Overview selection: windows at least half inside the band from
+        // `a` to `b`; the windows flush-snapped to `root` (indices).
+        "in_band" => json!(in_band(&rects(req, "rects")?, &band(pair(req, "a")?, pair(req, "b")?))),
+        "flush_cluster" => json!(flush_cluster(&rects(req, "rects")?, num(req, "root")? as usize, num(req, "gap")?)),
+        "bounds" => bounds(&rects(req, "rects")?).map_or(Value::Null, |b| out(&b)),
+        "grip_edges" => {
+            let r = rect(req.get("rect").ok_or("missing `rect`")?)?;
+            json!(grip_edges(&r, pair(req, "pos")?, num(req, "zoom")?))
         }
         "assist" => {
             let to = match req.get("to") {
@@ -334,6 +473,11 @@ fn call(req: &Value) -> R<Value> {
                 Some(t) => Value::Array(t.iter().map(out).collect()),
                 None => Value::Null,
             }
+        }
+        "tm_rescale" => {
+            let f = num(req, "factor")?;
+            MEMORY.with(|m| m.borrow_mut().rescale(f));
+            Value::Null
         }
         "tm_retain" => {
             let alive = ids(req, "ids");
