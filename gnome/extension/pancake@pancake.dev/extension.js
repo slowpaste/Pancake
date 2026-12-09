@@ -31,7 +31,7 @@ import {Stage, mapBelow, freeformZoom, rescale, settleStage, smoothstep, selectS
     leastMotionFrame, swipeNext, reverses, SWIPE_MIN, shotNear, assist, releaseLanding, isTwin,
     tmRemember, tmRecall, tmForget, tmRetain, tmRescale, snapMove, nearestPreset, split, nearestEmptyFrame,
     freeSpot, shotOfWindow, steerDesk, steer, aimedFrame, snappedFrame, anchorWeight, convergeShare,
-    ANCHOR_BLEND_FROM, tileOp, gripEdges, stepPreset, frameMarks, frameTarget, inBand, flushCluster,
+    ANCHOR_BLEND_FROM, tileOp, gripEdges, stepPreset, frameTarget, inBand, flushCluster,
     boundsOf as rectBounds} from './core.js';
 import {ringShapes, boundsOf, RING_WIDTH} from './rings.js';
 import {FramesIndicator} from './frames-indicator.js';
@@ -3175,16 +3175,12 @@ export default class PancakeExtension extends Extension {
         this._rings.connect('repaint', a => this._paintRings(a));
         this._overlay.add_child(this._rings);
         this._arms = [...Array(8)].map(() => box('background-color: white; border-radius: 1px;'));
-        // Frame snapping: a dot on each mark, the hot one in the accent, and
-        // the zone it gives, tinted (shown only while a window is dragged).
+        // Frame snapping: the zone a dragged window would take (no dots on the marks).
         const accent = `rgba(${ACCENT.map(c => Math.round(c * 255)).join(',')}`;
         this._zonePreview = box(`background-color: ${accent},0.18); border: 2px solid ${accent},0.9); border-radius: 12px;`);
-        this._marks = [...Array(9)].map(() => box('background-color: rgba(255,255,255,0.75); border-radius: 5px;'));
-        this._hotMark = box(`background-color: ${accent},1); border-radius: 7px; border: 2px solid white;`);
         // The Overview selection band: see-through tint, accent edge.
         this._band = box(`background-color: ${accent},0.12); border: 1px solid ${accent},0.9); border-radius: 4px;`);
-        for (const a of [this._wash, ...this._dims, this._outline, ...this._arms, this._zonePreview, ...this._marks,
-            this._hotMark, this._band])
+        for (const a of [this._wash, ...this._dims, this._outline, ...this._arms, this._zonePreview, this._band])
             this._overlay.add_child(a);
     }
 
@@ -3255,11 +3251,14 @@ export default class PancakeExtension extends Extension {
         });
     }
 
-    /** The frame's snapping marks and the zone preview while a window is dragged. */
+    /**
+     * The zone preview while a window is dragged over the frame. The marks
+     * themselves are not drawn (user, 2026-12-09: the dots didn't fit the
+     * style; the preview alone is cleaner).
+     */
     _layoutZones(frameShown) {
         const d = frameShown ? this._zoneDrag : null;
-        for (const a of [...this._marks, this._hotMark, this._zonePreview])
-            a.visible = false;
+        this._zonePreview.visible = false;
         const swap = this._tileMove?.target;
         if (swap && this._lock?.windows.has(swap)) {
             // A tile move's drop target: the tile it would swap with.
@@ -3270,20 +3269,9 @@ export default class PancakeExtension extends Extension {
         }
         if (!d)
             return;
-        frameMarks(this._frameRect()).forEach((m, i) => {
-            const p = this._toScreen(m), dot = this._marks[i];
-            const r = m.zone === 'Full' ? 7 : 5;
-            dot.set_position(Math.round(p.x - r), Math.round(p.y - r));
-            dot.set_size(2 * r, 2 * r);
-            dot.visible = true;
-        });
         const t = d.target;
         if (!t)
             return;
-        const p = this._toScreen(t.mark);
-        this._hotMark.set_position(Math.round(p.x - 7), Math.round(p.y - 7));
-        this._hotMark.set_size(14, 14);
-        this._hotMark.visible = true;
         const q = this._toScreen(t.rect);
         this._zonePreview.set_position(Math.round(q.x), Math.round(q.y));
         this._zonePreview.set_size(Math.round(t.rect.w * this._zoom), Math.round(t.rect.h * this._zoom));

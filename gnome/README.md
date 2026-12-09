@@ -148,7 +148,8 @@ Done:
   rings round the selection; gone with the Overview.
   `test/scenario-select.sh`.
 - Frame snapping zones (pancake-core `frame_zones`): a window dragged while
-  the frame is up shows the marks; dropped on one it takes the zone (corner
+  the frame is up previews the zone of the mark nearest the pointer (the
+  marks themselves aren't drawn); dropped there it takes the zone (corner
   quarter, edge half, centre full, beyond an edge the next screen).
   `test/scenario-zones.sh`.
 - Carry in the mouse viewfinder (`_carryBegin`, pancake-core `steer` with

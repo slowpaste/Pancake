@@ -1,7 +1,7 @@
 #!/bin/sh
 # Headless check: frame snapping zones (pancake-core's frame_zones). A
-# window dragged while the viewfinder frame is up: the marks show, the one
-# near the pointer lights its zone, and dropping there gives the window that
+# window dragged while the viewfinder frame is up: the mark near the
+# pointer previews its zone (no dots drawn), and dropping there gives the window that
 # zone (left half; just beyond the right edge = the whole screen next door).
 # Calls `_grabOpBegan`/`_grabOpEnded` (a real grab op isn't driven
 # headless). Needs a running test session (gnome/test/headless.sh start)
@@ -25,12 +25,12 @@ mark() { "$T/pc" Eval "const f = pancake._frameRect(); const p = pancake._toScre
 p=$(mark '{x: f.x + 4, y: f.y + f.h / 2}')
 "$T/pc" Move ${p% *} ${p#* } >/dev/null; sleep 0.3
 "$T/pc" Eval 'pancake._grabOpBegan(A, 1 /* MOVING */); return 1' >/dev/null; sleep 0.5
-check "marks shown, left lit" 'return pancake._marks.every(m => m.visible) && pancake._zoneDrag.target?.zone === "Left" &&
+check "left half previewed" 'return pancake._zoneDrag.target?.zone === "Left" &&
   pancake._zonePreview.visible'
 "$T/pc" Eval 'pancake._grabOpEnded(A, 1); return 1' >/dev/null; sleep 1.5
 check "dropped: the frame's left half" 'const f = pancake._frameRect(), r = pancake._rectOf(A);
   return Math.abs(r.x - (f.x + 8)) < 2 && Math.abs(r.y - (f.y + 8)) < 2 && Math.abs(r.h - (f.h - 16)) < 2 &&
-  Math.abs(r.w - ((f.w - 16 - 8) / 2)) < 2 && !pancake._marks.some(m => m.visible)'
+  Math.abs(r.w - ((f.w - 16 - 8) / 2)) < 2 && !pancake._zonePreview.visible'
 p=$(mark '{x: f.x + f.w + 30, y: f.y + f.h / 2}')
 "$T/pc" Move ${p% *} ${p#* } >/dev/null; sleep 0.3
 "$T/pc" Eval 'pancake._grabOpBegan(A, 1); return 1' >/dev/null; sleep 0.5

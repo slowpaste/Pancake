@@ -689,13 +689,15 @@ Zones are only for a realistic test layout; the magnet ignores them.
     `[snap] viewfinder = true`): the frame has corner and edge-midpoint marks
     (no centre cross). Dragging a window (any MoveGrab) while the frame is up
     at the viewfinder stage: pointer within 12% of the frame's short side of a
-    mark → corner = quarter, edge = half, centre (a small ring shown while
-    dragging) = full; the mark gets an accent dot and the zone previews (rounded, tinted); release
+    mark → corner = quarter, edge = half, centre = full; only the zone
+    previews (rounded, tinted), no dots on the marks or centre ring (user,
+    2026-12-09: the dots didn't fit the style, cleaner without; GNOME
+    too); release
     resizes/moves the window there. Each edge/corner mark has an inside
     and an outside half (`frame_zones::Target`, `target_at`): the pointer
     beyond the frame's edge → the window fills the whole neighbouring
     screen in the mark's direction (`neighbour_frame`, diagonal for
-    corners; the dot is drawn outside the edge). User, 2026-12-06.
+    corners). User, 2026-12-06.
     Zone rects = frame less the tiler's outer
     inset, split by `snap_gap`, so a zoned set is already its own tiling.
     The frame is sized as a tiled shot (`shot_area_on`: usable area with the
